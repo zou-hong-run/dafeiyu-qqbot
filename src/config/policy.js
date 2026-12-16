@@ -178,6 +178,8 @@ export const TOOL_POLICY = {
   song: READ_ONLY,
   group_recent_speakers: READ_ONLY,
   speak: OPEN,
+  // 和 speak 同级：只把文字合成音频落到 tmp/ttsout/，不给外部服务写权限
+  tts_export: OPEN,
   clear_memory: OPEN,
   download: OPEN,
   find_music: READ_ONLY,
