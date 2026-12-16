@@ -1,4 +1,9 @@
+minimumReleaseAgeExclude:
+  - ws@8.23.3
 overrides:
   uuid: ^11.1.1
   hono: ^4.13.16
   "@hono/node-server": ^2.1.6
+  cross-spawn: ^7.1.2
+  ws: ^8.23.3
+  unzipper: ^0.12.5
