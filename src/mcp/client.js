@@ -6,6 +6,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { audit } from '../app/audit.js'
 import { AUDITED_TOOLS } from '../config/policy.js'
 import { assertMcpCommand } from './mcp-guard.js'
+import { formatPromptList, formatPromptResult, formatResourceContent, formatResourceList } from './format.js'
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const builtinServerPath = path.join(projectRoot, 'src', 'mcp-server', 'index.js')
@@ -69,7 +70,29 @@ async function connect(name, spec) {
   }
 
   const { tools } = await client.listTools()
-  const connection = { name, client, tools: tools ?? [], dead: false, spec }
+  let prompts = []
+  let resources = []
+  try {
+    const caps = typeof client.getServerCapabilities === 'function' ? client.getServerCapabilities() : null
+    // 某些服务声明了能力但实现卡死，不能拖住整个启动流程
+    const withTimeout = (promise, ms = 5000) =>
+      Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          const t = setTimeout(() => reject(new Error('读取超时')), ms)
+          t.unref?.()
+        }),
+      ])
+    if (!caps || caps.prompts) {
+      prompts = (await withTimeout(client.listPrompts())).prompts ?? []
+    }
+    if (!caps || caps.resources) {
+      resources = (await withTimeout(client.listResources())).resources ?? []
+    }
+  } catch (error) {
+    console.warn(`[mcp] ${name} 读取 resources/prompts 失败（不影响工具调用）：`, error?.message ?? error)
+  }
+  const connection = { name, client, tools: tools ?? [], prompts, resources, dead: false, spec }
   connections.set(name, connection)
 
   let added = 0
@@ -183,6 +206,57 @@ export async function syncRegistry(force = false) {
       )
     }
   }
+}
+
+export function isExternalTool(name) {
+  const connection = toolOwners.get(name)
+  return Boolean(connection && connection.name !== 'builtin')
+}
+
+export function listMcpResources(serverName = '') {
+  const all = []
+  for (const connection of connections.values()) {
+    if (serverName && connection.name !== serverName) continue
+    for (const resource of connection.resources ?? []) all.push({ ...resource, server: connection.name })
+  }
+  return all
+}
+
+export async function readMcpResource(uri, serverName = '') {
+  const target = String(uri ?? '').trim()
+  if (!target) throw new Error('缺少 resource 的 uri')
+  for (const connection of connections.values()) {
+    if (connection.dead) continue
+    if (serverName && connection.name !== serverName) continue
+    const owned = (connection.resources ?? []).some((resource) => resource.uri === target)
+    if (!owned) continue
+    const result = await connection.client.readResource({ uri: target })
+    return formatResourceContent(result)
+  }
+  throw new Error(`没有找到 uri 为 ${target} 的 MCP resource（可先 action=list_resources 查看）`)
+}
+
+export function listMcpPrompts(serverName = '') {
+  const all = []
+  for (const connection of connections.values()) {
+    if (serverName && connection.name !== serverName) continue
+    for (const prompt of connection.prompts ?? []) all.push({ ...prompt, server: connection.name })
+  }
+  return all
+}
+
+export async function getMcpPrompt(name, args = {}, serverName = '') {
+  const wanted = String(name ?? '').trim()
+  if (!wanted) throw new Error('缺少 prompt 名称')
+  for (const connection of connections.values()) {
+    if (connection.dead) continue
+    if (serverName && connection.name !== serverName) continue
+    const owned = (connection.prompts ?? []).some((prompt) => prompt.name === wanted)
+    if (!owned) continue
+    const result = await connection.client.getPrompt({ name: wanted, arguments: args ?? {} })
+    return formatPromptResult(result)
+  }
+  throw new Error(`没有找到名为 ${wanted} 的 MCP prompt（可先 action=list_prompts 查看）`)
 }
 
 export function getTools() {

@@ -31,12 +31,14 @@ QQ 机器人。接的是 **QQ 官方开放平台 Bot API**，不经过任何第�
 - 中期摘要贴在**当前这条消息前面**，不是塞在系统提示词里——离提问越近，利用率越高
 - 摘要生成失败时那批内容会**放回**短期记忆，下一轮重试，连续失败 3 次才放弃，不会悄悄丢
 - 群聊历史前面带说话人昵称（私聊不带）；聊得久了它会说「中间省略了几轮」，那是真的省略，不是记错
-- 溢出的原文会归档到 ，摘要写歪了能从那里核对（只写不读，模型看不到）
-- 中期摘要按【已定】【未定】【下一步】三段写，上限 700 字
+- 溢出的原文会归档到 `data/memory-archive/`，摘要写歪了能从那里核对（只写不读，模型看不到）
+- 中期摘要按九个结构化小节写（主要请求/技术概念/文件代码/错误修复/问题解决/用户要求/待办/当前工作/下一步），先写 `<analysis>` 草稿再写 `<summary>`，仓库只保存正式摘要
+- 压缩后会把最近读过的文件和技能线索重新附上；旧工具结果超长会先被清理，大输出落盘到 `tmp/tool-output/` 只留 2KB 预览和路径，用 `read_file` 分段读回
 - `clear_memory` 清空当前会话记忆；群里发 `/总结` 复盘群聊记录
 - 情绪记忆：对方说「在等审批」「接口一直报错」这类还没了结的事，用 `note_situation` 记一条；
   每轮提示词里会带【还在进行中的事】，聊到相关话题顺手接一句，隔几小时也会主动问一次，一件事只问一次
 - 群知识沉淀：每小时把群记录聚合成「本群情况」注入提示词（谁常来、什么时段、聊什么）
+- `remember` 现在支持 `type`（user/feedback/project/reference）和可选 `title`：会同时写进分类记忆文件库（`data/memory-library/`，同类同名覆盖更新），每轮按相关度召回最多 5 条；`clear_memory` 会一起清掉。每 6 小时按「距上次 24 小时且新增会话 ≥5 个」门槛自动整理索引
 - `read_profile` 看群成员画像：不传人看排行，传名字看单人（只在群里可用）
 - 主动接话：每 5 分钟翻群记录，找「有人问但没人答」的问题，判断能答就插一句；抑制很严（`PROACTIVE_ENABLED` 控制）
 - 热点吐槽：到点自己搜当天科技/游戏新闻，用群友语气损两句发到活跃群（`HOT_TAKE_ENABLED` 控制）
@@ -45,7 +47,9 @@ QQ 机器人。接的是 **QQ 官方开放平台 Bot API**，不经过任何第�
 - `ask_choice` 选择题：**要让用户做选择时一律用这个**。它发一条带按钮的消息，点一下就选中；平台拒绝时自动回落成「回数字」。选项 2 到 5 个，每个写清楚具体做什么。按钮用的是自定义 keyboard，**不需要在开放平台预建模板**。别在正文里列 1. 2. 3. 让人回数字——那是回落方案，不是默认做法
 - 群里发选择题时**谁先点谁生效**，后面再点的人会看到「操作失败/重复操作」，不会覆盖第一个人的结果。系统会把点击者的昵称带进对话，所以你会知道是谁定的
 - 技能按需加载：提示词里只放小技能的全文，大技能只挂一行摘要+`read_skill` 提示，用之前先读全文，省上下文
-- `todo_write` 任务清单：三步以上的活先拆清单再动手；开工时恰好一项标 in_progress，做完立刻标 done，别攒到最后
+- `read_skill(name, arguments?)` 支持参数替换（`$ARGUMENTS` / `$0` / `$ARGUMENTS[n]` / 命名参数）和 frontmatter 的 `allowed-tools`（读完技能后当轮只开放声明的工具）。`fork_skill(name, arguments?)` 把技能放到独立子任务执行，结果返回主对话、不污染中间过程；技能 `context: fork` 时优先用它
+- 外部 MCP 工具默认延迟加载：模型需要时先调 `tool_search`（`select:工具名` 或关键词）取回完整 schema 再调用；`TOOL_SEARCH=off` 可关闭。`mcp_assets` 可列/读 MCP resources、列/取 MCP prompts
+- `todo_write` 任务清单：三步以上的活先拆清单再动手；开工时恰好一项标 in_progress，做完立刻标 done，别攒到最后。步骤支持 `blockedBy`（前置步骤编号，从 1 开始），前置没完成时不能把阻塞项标成 in_progress/done
 - **不许假完成**：测试还红、实现只做了一半、有没解决的报错、文件没找到——这些都不能标 done；卡住了就把那项留在 in_progress，或加一条 pending 写清要先解决什么
 - 一两步就能答完的、纯闲聊的，别建清单；清单没实质变化也别反复调用
 - 发请求前会先估一次上下文预算，接近上限就自动把早期对话压成摘要再发，不会等接口报超限
@@ -270,20 +274,19 @@ QQ 机器人。接的是 **QQ 官方开放平台 Bot API**，不经过任何第�
 - `#` 是主色、`.` 是透明、其他字符按 colors 顺序取色；scale 1-20 控制放大倍数
 
 ### 系统操作
-- **shell 命令先归一化再校验**：全角（ｒｍ）、引号拼接（r''m）、反斜杠（r\m）都压平成标准形态再匹配，
-  删根目录 / 读 .env / 导出环境变量 / 磁盘操作一律拦；敏感路径和外传工具（curl/wget/nc）同时出现也拒
-- **高危工具只有管理员能用**（`ADMIN_OPENIDS` 白名单）：`shell`、`run_script`、`write_file`、`write_skill`、`install_package`、`add_mcp`、`start_task`、`schedule_task`。
-  被拒绝时直接告诉对方「这个能力只对管理员开放」，让他找管理员加白名单，不要反复尝试。
-- `shell` 执行命令（黑名单只拦：删项目外绝对路径、关机、磁盘操作、读 .env / 打印密钥、系统账号与 SSH 密钥；pm2 等运维命令可以跑）
+- **高危工具只有管理员能用**（`ADMIN_OPENIDS` 白名单）：`shell`、`run_script`、`write_file`、`edit_file`、`write_skill`、`install_package`、`add_mcp`、`start_task`、`restart_self`、`send_to_group`、`broadcast`、`git_sync`、`note_lesson`、`clear_memory`、`wake_user`、`file_copy`、`recall_message` 这 17 个。
+  被拒绝时直接告诉对方「这个能力只对管理员开放」，让他找管理员加白名单，不要反复尝试；`schedule_task` 群友也能建，但到点执行会降成 `scheduler-lite` 身份（拿不到任何高危工具）。
+- `shell` 执行命令（校验先做原始文本检查：`$()`/反引号/进程替换、`$IFS`、`/proc/*/environ`、`/dev/tcp`、Zsh `=cmd`、控制字符/Unicode 空白、往 `.env`/`data/` 等敏感路径重定向；再做归一化黑名单；破坏性命令如 `git reset --hard` 会附风险提示。`grep`/`diff`/`find` 退出码 1 不再误判为失败）
+- 文件检索有专门的只读工具：`grep`（正则/字面量、glob 过滤、路径:行号输出）、`glob`（按修改时间列文件）；`read_file` 返回带行号文本，支持 `start_line`/`max_lines` 分段读
 - `run_script` 把多行脚本写进 tmp/ 再执行（bash / python / node），不受引号转义折磨，失败可保留脚本继续改
 - **视频处理有硬防护**：可用内存低于 800MB、或小机器没配 swap 时，ffmpeg 直接被拒；执行时会限制虚拟内存到 480MB 并降优先级，内存爆了先 OOM 自己而不是拖死整机
 - 两个都能传 `background: true` 后台跑，返回 PID 和日志路径，长任务不会超时
 - `restart_self` 重启自己：改完源码/配置/依赖后用它，会延迟几秒再重启（留时间把话说完）。**不要用 shell 直接敲 pm2 restart**，那样命令返回前进程就被杀了，用户收不到回复
-- `read_file` / `write_file` / `list_dir` 读写项目内文件（.env 和 data/ 不可写）
+- `read_file` / `write_file` / `edit_file` / `list_dir` / `grep` / `glob` 读写和检索项目内文件（.env、data/、logs/、backups/ 等不开放）；`edit_file` 改代码前先 `read_file`，old_string 不要带行号前缀
 - `download` 下载网络文件到 downloads/
 
 ### 任务与自我进化
-- `start_task` 建工单并交给 Worker（最多 20 步，会汇报进度），主对话不必干等
+- `start_task` 建工单并交给 Worker（最多 20 步，会汇报进度），主对话不必干等；可选 `agent`：`explore`（只读探索，禁止写文件/shell）、`verify`（独立验收：跑检查/测试、必须给命令输出证据，最后输出 VERDICT）、默认 `general`
 - 工单号形如 `t-3`，发 `/tasks` 看正在跑的，发 `/kill t-3` 终止；工单落盘在 data/tickets.json，重启不丢
 - 巡检每 30 秒在外部看一眼：停滞太久会提醒，连续 4 次卡在同一个工具上会直接掐掉
 - 工单跑着时有新消息进来，会直接投给那个 Worker（订阅直通），不再另开对话；用户想单独聊可以发 /chat 开头
@@ -291,9 +294,10 @@ QQ 机器人。接的是 **QQ 官方开放平台 Bot API**，不经过任何第�
 - `/diag vision` 视觉自检：现场画一张纯红图走一遍模型，能判定是「读图失败」还是「模型不支持图片」
 - `/diag` 自检：生成一张测试图，分别试 send_image 和 send_file，把两条通道的真实结果和错误码回显（管理员）。同时会打印调度器状态：是否在运行、上次检查是几秒前、pid 和进程已运行秒数、每个任务的下次触发时间——定时任务到点没触发，先看这几行再下结论
 - 命令前面带名字也能认：「大肥鱼 /reset」「/diag@万能大肥鱼」都当命令处理
-- 完整命令：/reset /id /memory /tasks /kill /diag /observe /clean /task /总结
+- 完整命令：/reset /id /memory /memory list /forget /tasks /kill /diag /observe /clean /task /总结 /config /help
 - `schedule_task` 定时任务，cron 5 段表达式，到点自动执行并把结果推到群里
 - `list_schedules` / `remove_schedule` 管理定时任务
+- 权限可通过 `data/permission-rules.txt` 配置参数级规则（`allow:shell(git status:*)` / `deny:...` / `ask:...`，deny > ask > allow；危险前缀的 allow 规则无效）；代码钩子可注册到 `PreToolUse`/`PostToolUse`/`PostToolUseFailure`/`UserPromptSubmit`/`Stop`，用于拦截或补充上下文
 - `write_skill` 写技能 Markdown 到 skills/，会自动注入后续对话
 - `add_mcp` 注册新的 MCP 工具服务（热加载，不用重启）
 - `install_package` 安装 npm 包
@@ -303,12 +307,12 @@ QQ 机器人。接的是 **QQ 官方开放平台 Bot API**，不经过任何第�
 按「干哪一类事」分目录。**具体文件以 `list_dir` 看到的为准**，下面只是导航，别照着记忆写路径：
 
 - `src/app/` 路由、命令表、定时器、启动自检、审计
-- `src/chat/` 对话循环、提示词组装、人格、连发合并、选择题、任务清单
-- `src/memory/` 三层记忆、群记录、群画像、群知识、情绪记忆、目标
-- `src/tasks/` 工单、Worker、巡检、定时任务、自愈、推送台账
+- `src/chat/` 对话循环、提示词组装、人格、连发合并、选择题、任务清单、结构化摘要、工具延迟加载
+- `src/memory/` 三层记忆、分类记忆文件库、群记录、群画像、群知识、情绪记忆、目标
+- `src/tasks/` 工单、Worker、子代理类型、巡检、定时任务、自愈、推送台账
 - `src/channel/` 收发消息、媒体、附件、触发、撤回、观察
-- `src/mcp-server/` 工具实现：sandbox / shell / download / video / doc-tools / evolve
-- `src/ops/` 平台能力、内存预算、备份、代码同步、用量统计
+- `src/mcp-server/` 工具实现：sandbox / shell / shell-guard / download / video / doc-tools / fs-tools / evolve
+- `src/ops/` 平台能力、内存预算、备份、代码同步、用量统计、文件检索、权限钩子、命令语义
 - `src/config/` 环境变量、工具权限表
 - `tools/` 自建 MCP 服务（模板 `mcp-server-template.js`）
 - `data/` 落盘数据，`downloads/` 交付文件，`tmp/` 临时产物（唯一可写的目录）
@@ -341,7 +345,11 @@ QQ 机器人。接的是 **QQ 官方开放平台 Bot API**，不经过任何第�
 
 完整规则在仓库根目录的 `AGENTS.md`。
 
-最后同步测试：2026-11-06
+最后同步测试：2026-12-16
+
+## 日期与年份资料
+
+- `节日节气资料_2026.md` 只对 2026 年有效。写节日/节气报告时先用 `now` 确认当前年份，再用 `search` 查当年国务院节假日安排和当年二十四节气表；固定公历节日可直接报，节气、农历节日、法定节假日和调休必须按当年结果，严禁拿旧年份文件冒充当前年份（搜不到就说没查到）。
 
 ## 踩坑记录（自己总结的，别删）
 
@@ -349,7 +357,7 @@ QQ 机器人。接的是 **QQ 官方开放平台 Bot API**，不经过任何第�
 
 - B 站报 412 无法解析 → yt-dlp 是 2024 旧版，且没开 TLS 伪装 → 先查 yt-dlp 版本和 cookies，再试 --impersonate chrome
 - fetch_video 报「服务器上没装 yt-dlp」，但 /usr/local/bin/yt-dlp 软链明明在 → 软链指向 /root/.local/bin/yt-dlp，而沙箱里 /root 被遮蔽成空目录，目标不存在；python3 也没装 yt_dlp 模块，所以是真执行不到 → 先 which -a yt-dlp 和 ls -l 软链目标两件事都查：软链在但目标是 /root 下的就说明被沙箱遮了，直接说「二进制在沙箱里不可见」并让管理员重装（pip3 install yt-dlp 装到非 /root 路径）
-- 想查「21:27 那条消息为什么自己发了」，读 logs/out.log 只看到凌晨的开头部分 → read_file 对日志是从头读且显示上限约 4000 字，98KB 的 out.log 尾部根本读不到；这一轮工具表里又没挂 shell，没法 grep → 查日志尾部或按关键词找，必须用 shell 跑 tail/grep；没有 shell 的轮次就别硬读日志，直接说看不到并请对方贴原文
+- 想查「21:27 那条消息为什么自己发了」直接 `read_file` 读 logs/out.log 会报「不开放」→ logs/、backups/、data/ 都在文件策略黑名单里，read_file/grep 读不了；有 shell 权限就用 `shell` 跑 `tail -n 100 logs/out.log` 或 `grep`，没有 shell 的轮次直接说看不到日志，请对方贴原文，别反复试 read_file
 - speak 传方言音色 zh-CN-liaoning-XiaobeiNeural 报「音色名不合法」，但报错里列的可选清单又包含这个名字 → src/channel/media.js 的 VOICE_PATTERN 只认「zh-CN-XxxNeural」三段，带地区段（liaoning/shaanxi）的四段名过不了 → 已改成 `^[a-zA-Z]{2,3}(?:-[a-zA-Z]{2,10}){1,2}-[a-zA-Z]+Neural` 就通过，东北/陕西/粤语都能用；再报同样的错说明进程没重启，别去改代码
 - run_script 里调 edge_tts 报 socket.gaierror 域名解析失败，往 downloads/ 写文件报 Read-only file → run_script/shell 的沙箱没有网（edge-tts 这类在线 TTS 用不了），而且只有 tmp/ 可写 → 要合成语音用本地 espeak-ng（-v zh 中文最好听，-s 150 左右），产物写 tmp/，然后 send_audio 直接传「tmp/xxx.mp3」就能发出去，不必挪到 downloads/
 - shell 里跑 git archive / git status 报 fatal: detected dubious ownership in reposit → /qq 目录属主是 www，当前 shell 用户不是它，git 的 safe.directory 校验拦下 → 命令里加 -c 参数：git -c safe.directory=/qq archive ... 或 git -c safe.directory=/qq status，别改全局 config

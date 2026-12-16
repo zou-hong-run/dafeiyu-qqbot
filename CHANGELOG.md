@@ -1,5 +1,25 @@
 # 变更日志
 
+## v3.4.0 — 2026-12-16
+
+Agent 运行时能力升级：工具延迟加载、结构化上下文压缩、分类记忆文件库、只读文件检索、技能参数与隔离执行、Explore/Verify 子代理、参数级权限规则、生命周期钩子、MCP resources/prompts 和任务依赖图。完整说明见 [docs/release-v3.4.0.md](docs/release-v3.4.0.md)。
+
+### 新增
+
+- 外部 MCP 工具延迟加载 `tool_search`，`TOOL_SEARCH=off` 可关闭；新增 `mcp_assets` 读取 MCP resources/prompts
+- 结构化摘要（`<analysis>` + `<summary>` 九段）、旧工具结果清理、落盘预览与压缩后线索恢复
+- 只读检索工具 `grep` / `glob`，`read_file` 支持行号和 `start_line` / `max_lines`
+- 技能 `allowed-tools`、参数替换、`fork_skill` 隔离子任务；`start_task` 支持 `explore` / `verify` 子代理
+- 分类记忆文件库 `data/memory-library/`（四类 + 索引 + 定时整理），`remember` 支持 `type` / `title`
+- 参数级权限规则 `data/permission-rules.txt`、生命周期钩子 `PreToolUse` 等
+- `todo_write` 支持 `blockedBy` 依赖
+
+### 安全与修复
+
+- Shell 守卫增加命令替换、`$IFS`、`/proc/*/environ`、`/dev/tcp`、Unicode 空白、敏感重定向检查；破坏性命令提示；`grep`/`diff`/`find` 退出码 1 修复
+- MCP 读取 resources/prompts 加超时；`/forget` 同步清理分类记忆
+- 旧节日节气定时任务启动时自动迁移为按当前年份查询；`节日节气资料_2026.md` 增加过期警示
+
 ## v3.0.0 — 2026-11-06
 
 安全架构重做：从「能跑命令的机器人」变成「命令跑在能说清楚边界的地方」。功能没变，边界全换了。完整说明见 [docs/release-v3.0.0.md](docs/release-v3.0.0.md)。

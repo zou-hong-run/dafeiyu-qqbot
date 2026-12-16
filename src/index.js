@@ -9,6 +9,7 @@ import { startMcp, getTools, syncRegistry, callTool, stopMcp } from './mcp/clien
 import { isAdmin, isConfiguredAdmin, describePolicy, describeAdminPolicy } from './config/policy.js'
 import { ensureSkillsDir } from './skills/skills.js'
 import { evictIdleSessions, recentSessions, flush } from './memory/memory.js'
+import { consolidateLibrary } from './memory/library.js'
 import { flushTickets } from './tasks/ticket.js'
 import { startWatchdog, stopWatchdog } from './tasks/watchdog.js'
 import { commitAndPush, describeStatus } from './ops/sync.js'
@@ -280,12 +281,13 @@ async function handleMessage(event, trigger = 'at', overrideText = '') {
       broadcastSender: broadcastSenderFor(event),
 
       onStep: progressReporter(event),
-      startTask: (goal) =>
+      startTask: (goal, options = {}) =>
         launchTask({
           sessionKey: key,
           scope,
           actor,
           goal,
+          agent: options.agent,
           notify: notifierFor(event),
           tools: toolsForScope(scope, actor),
           sendImage: imageSenderFor(event),
@@ -1301,6 +1303,22 @@ try {
   } catch (error) {
     console.warn('[备份] 启动备份失败：', error?.message ?? error)
   }
+
+  // 分类记忆库整理：满足时间（24h）和新增会话（5 个）双门槛才重建索引/去重
+  const memoryConsolidateTimer = setInterval(() => {
+    if (shuttingDown) return
+    try {
+      const result = consolidateLibrary()
+      if (result.ran) {
+        console.log(
+          `[记忆整理] 整理 ${result.sessions} 个会话：${result.indexed} 条索引，去重 ${result.removedDuplicates} 条`,
+        )
+      }
+    } catch (error) {
+      console.warn('[记忆整理] 出错：', error?.message ?? error)
+    }
+  }, 6 * 60 * 60 * 1000)
+  memoryConsolidateTimer.unref?.()
 
   const mediaTtlHours = env.mediaTtlHours
   const cleaner = setInterval(async () => {

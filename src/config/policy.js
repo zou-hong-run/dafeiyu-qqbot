@@ -144,6 +144,8 @@ const SHELL = {
 
 export const TOOL_POLICY = {
   search: READ_ONLY,
+  tool_search: READ_ONLY,
+  mcp_assets: READ_ONLY,
   fetch: READ_ONLY,
   now: READ_ONLY,
   system_info: READ_ONLY,
@@ -206,10 +208,13 @@ export const TOOL_POLICY = {
   edit_file: OPEN,
   read_file: READ_ONLY,
   list_dir: READ_ONLY,
+  grep: READ_ONLY,
+  glob: READ_ONLY,
 
   write_skill: OPEN,
   list_skills: READ_ONLY,
   read_skill: READ_ONLY,
+  fork_skill: OPEN,
   note_lesson: OPEN,
   add_mcp: OPEN,
   list_mcp: READ_ONLY,

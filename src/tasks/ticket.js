@@ -61,7 +61,7 @@ function scheduleSave() {
 
 load()
 
-export function createTicket({ sessionKey, target, goal, actor = '', scope = 'group', source = 'im' }) {
+export function createTicket({ sessionKey, target, goal, actor = '', scope = 'group', source = 'im', agent = 'general' }) {
   const id = `t-${++seq}`
   const now = Date.now()
   const ticket = {
@@ -72,6 +72,7 @@ export function createTicket({ sessionKey, target, goal, actor = '', scope = 'gr
     actor,
     scope,
     source,
+    agent: String(agent ?? 'general'),
     status: STATUS.pending,
     step: 0,
     reports: 0,

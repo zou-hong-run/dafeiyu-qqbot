@@ -29,8 +29,8 @@ function firstMeaningfulLine(text) {
   return ''
 }
 
-/** 解析开头的 --- 元数据块（name / description / when-to-use / inject） */
-function parseSkill(text) {
+/** 解析开头的 --- 元数据块（name / description / when-to-use / inject / allowed-tools / arguments / context 等） */
+export function parseSkill(text) {
   const raw = String(text ?? '')
   const matched = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/)
   if (!matched) return { body: raw, meta: {} }
@@ -87,20 +87,128 @@ export function listSkills() {
   return result.sort((a, b) => b.mtime - a.mtime)
 }
 
+function splitList(value) {
+  const raw = String(value ?? '')
+    .trim()
+    .replace(/^\[|\]$/g, '')
+  if (!raw) return []
+  return raw
+    .split(/[,，\s]+/)
+    .map((part) => part.trim().replace(/^["']|["']$/g, ''))
+    .filter(Boolean)
+}
+
+function parseArgNames(value) {
+  return splitList(value).filter((name) => !/^\d+$/.test(name))
+}
+
+const TOOL_ALIASES = {
+  read: 'read_file',
+  write: 'write_file',
+  edit: 'edit_file',
+  bash: 'shell',
+  ls: 'list_dir',
+}
+
+export function normalizeSkillToolName(name) {
+  const raw = String(name ?? '').trim().toLowerCase()
+  return TOOL_ALIASES[raw] ?? raw
+}
+
+/** 技能 allowed-tools 工具过滤：空列表表示不限制；兼容大小写和 Claude 风格工具名 */
+export function filterAllowedTools(tools, allowedNames, keepNames = ['tool_search', 'read_skill']) {
+  if (!Array.isArray(allowedNames) || allowedNames.length === 0) return Array.isArray(tools) ? tools : []
+  const allowed = new Set([...allowedNames, ...keepNames].map(normalizeSkillToolName))
+  return (Array.isArray(tools) ? tools : []).filter((tool) =>
+    allowed.has(normalizeSkillToolName(tool?.function?.name ?? tool?.name ?? '')),
+  )
+}
+
+/** 按 shell 习惯拆参数：支持单双引号，不展开变量 */
+export function splitSkillArgs(args) {
+  const raw = String(args ?? '').trim()
+  if (!raw) return []
+  const result = []
+  const regex = /"([^"]*)"|'([^']*)'|(\S+)/g
+  let match
+  while ((match = regex.exec(raw)) !== null) {
+    result.push(match[1] ?? match[2] ?? match[3])
+  }
+  return result
+}
+
+/** 技能正文参数替换：$ARGUMENTS、$ARGUMENTS[n]、$0、$name */
+export function substituteSkillArgs(content, args, argNames = []) {
+  let text = String(content ?? '')
+  if (args === undefined || args === null) return text
+  const raw = String(args)
+  const parsed = splitSkillArgs(raw)
+
+  for (let i = 0; i < argNames.length; i += 1) {
+    const name = argNames[i]
+    if (!name) continue
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    text = text.replace(new RegExp(`\\$${escaped}(?![\\[\\w])`, 'g'), parsed[i] ?? '')
+  }
+  text = text.replace(/\$ARGUMENTS\[(\d+)\]/g, (_, index) => parsed[Number(index)] ?? '')
+  text = text.replace(/\$(\d+)(?!\w)/g, (_, index) => parsed[Number(index)] ?? '')
+  const before = text
+  text = text.replaceAll('$ARGUMENTS', raw)
+  if (text === before && raw.trim()) text = `${text}\n\nARGUMENTS: ${raw}`
+  return text
+}
+
 function readSkillEntry(item) {
   try {
     const raw = fs.readFileSync(item.full, 'utf8')
     const { body, meta } = parseSkill(raw)
     return {
       ...item,
+      raw,
       body: body.trim(),
       description: meta.description || meta.name || firstMeaningfulLine(body).slice(0, SUMMARY_CHARS),
       whenToUse: meta['when-to-use'] || meta.when || '',
       inject: meta.inject || 'auto',
+      allowedTools: splitList(meta['allowed-tools'] || meta.allowed_tools),
+      argNames: parseArgNames(meta.arguments),
+      argumentHint: meta['argument-hint'] || meta.argument_hint || '',
+      context: String(meta.context || '').toLowerCase(),
+      model: meta.model || '',
+      disableModelInvocation: ['true', 'yes', '1'].includes(
+        String(meta['disable-model-invocation'] || meta.disable_model_invocation || '').toLowerCase(),
+      ),
     }
   } catch {
     return null
   }
+}
+
+function findSkillItem(name) {
+  const wanted = String(name ?? '')
+    .trim()
+    .replace(/\.md$/i, '')
+  if (!wanted) throw new Error('要传技能名')
+
+  const skills = listSkills()
+  const hit =
+    skills.find((item) => item.name === wanted) ??
+    skills.find((item) => item.name.toLowerCase() === wanted.toLowerCase())
+  if (!hit) {
+    throw new Error(
+      skills.length === 0
+        ? '当前没有任何技能。'
+        : `没有叫「${wanted}」的技能。现有的：${skills.map((item) => item.name).join('、')}`,
+    )
+  }
+  return hit
+}
+
+/** 读技能元数据与正文（不截断），供 fork_skill 和工具层查询 */
+export function getSkill(name) {
+  const hit = findSkillItem(name)
+  const entry = readSkillEntry(hit)
+  if (!entry) throw new Error(`技能 ${name} 读取失败`)
+  return entry
 }
 
 export function skillsPrompt() {
@@ -146,28 +254,17 @@ export function skillsPrompt() {
   return cached.text
 }
 
-/** 读某个技能的全文（供 read_skill 工具用） */
-export function readSkill(name) {
-  const wanted = String(name ?? '').trim().replace(/\.md$/i, '')
-  if (!wanted) throw new Error('要传技能名')
-
-  const skills = listSkills()
-  const hit =
-    skills.find((item) => item.name === wanted) ??
-    skills.find((item) => item.name.toLowerCase() === wanted.toLowerCase())
-
-  if (!hit) {
-    throw new Error(
-      skills.length === 0
-        ? '当前没有任何技能。'
-        : `没有叫「${wanted}」的技能。现有的：${skills.map((item) => item.name).join('、')}`,
-    )
+/** 读某个技能的全文（供 read_skill 工具用）；支持 $ARGUMENTS 参数替换 */
+export function readSkill(name, args) {
+  const entry = getSkill(name)
+  if (entry.disableModelInvocation) {
+    throw new Error(`技能「${entry.name}」设置了 disable-model-invocation，不能由模型主动调用`)
   }
-
-  const raw = fs.readFileSync(hit.full, 'utf8')
-  const { body } = parseSkill(raw)
-  const text = (body || raw).trim()
-  return text.length > MAX_READ_CHARS
-    ? `${text.slice(0, MAX_READ_CHARS)}\n…（原文 ${text.length} 字，已截断）`
-    : text
+  let text = (entry.body || entry.raw || '').trim()
+  if (args !== undefined && args !== null) {
+    text = substituteSkillArgs(text, String(args), entry.argNames)
+  }
+  const note = entry.allowedTools.length > 0 ? `\n\n（本技能限制可用工具：${entry.allowedTools.join('、')}）` : ''
+  const body = text.length > MAX_READ_CHARS ? `${text.slice(0, MAX_READ_CHARS)}\n…（原文 ${text.length} 字，已截断）` : text
+  return body + note
 }

@@ -103,3 +103,47 @@ test('静音：时长被夹在 1 分钟到 24 小时之间', () => {
   unmuteGroup('test-clamp-1')
   unmuteGroup('test-clamp-2')
 })
+
+test('任务清单：被阻塞的步骤不能直接标 in_progress 或 done', () => {
+  assert.throws(
+    () =>
+      writeTodos(KEY, [
+        { title: '先装依赖', status: 'pending' },
+        { title: '再跑测试', status: 'in_progress', blockedBy: [1] },
+      ]),
+    /阻塞/,
+  )
+  clearTodos(KEY)
+})
+
+test('任务清单：前置步骤完成后阻塞解除，提示词显示阻塞关系', () => {
+  writeTodos(KEY, [
+    { title: '先装依赖', status: 'pending' },
+    { title: '再跑测试', status: 'pending', blockedBy: [1] },
+  ])
+  const prompt = todoPrompt(KEY)
+  assert.match(prompt, /1\. \[ \] 先装依赖/)
+  assert.match(prompt, /2\. \[ \] 再跑测试（被 #1 阻塞）/)
+
+  assert.throws(
+    () =>
+      writeTodos(KEY, [
+        { title: '先装依赖', status: 'pending' },
+        { title: '再跑测试', status: 'done', blockedBy: [1] },
+      ]),
+    /阻塞/,
+  )
+
+  writeTodos(KEY, [
+    { title: '先装依赖', status: 'done' },
+    { title: '再跑测试', status: 'in_progress', blockedBy: [1] },
+  ])
+  assert.equal(listTodos(KEY)[1].status, 'in_progress')
+  clearTodos(KEY)
+})
+
+test('任务清单：越界或指向自己的 blockedBy 被忽略', () => {
+  writeTodos(KEY, [{ title: '独立步骤', status: 'in_progress', blockedBy: [1, 9, 0, -1] }])
+  assert.equal(listTodos(KEY)[0].blockedBy, undefined)
+  clearTodos(KEY)
+})

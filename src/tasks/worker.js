@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { env } from '../config/env.js'
 import { runTaskAgent, verifyCompletion, summarizeTask } from '../chat/deepseek.js'
 import { recordTemplate } from '../skills/templates.js'
+import { normalizeAgentType } from './agents.js'
 import {
   createTicket,
   finishTicket,
@@ -45,6 +46,11 @@ const TOOL_LABELS = {
   install_package: '安装依赖',
   add_mcp: '注册新工具',
   write_skill: '写技能',
+  grep: '搜索文件内容',
+  glob: '查找文件',
+  tool_search: '加载外部工具',
+  mcp_assets: '读取 MCP 资源',
+  fork_skill: '执行技能',
 }
 
 export function describeTool(name) {
@@ -122,6 +128,7 @@ export function startTask({
   groupsReader,
   gitSync,
   runAgent = runTaskAgent,
+  agent = 'general',
 }) {
   if (busyTasks(sessionKey).length > 0) {
     throw new Error('这个会话已经有一个工单在跑了，等它结束再开新的')
@@ -135,7 +142,8 @@ export function startTask({
     return { type, id: rest.join(':') }
   })()
 
-  const ticket = createTicket({ sessionKey, target, goal, actor, scope })
+  const agentType = normalizeAgentType(agent)
+  const ticket = createTicket({ sessionKey, target, goal, actor, scope, agent: agentType })
   const controller = new AbortController()
   const context = workerContext(ticket.id)
 
@@ -230,6 +238,7 @@ export function startTask({
           signal: controller.signal,
           sessionKey: context.sessionKey,
           workdir: context.dir,
+          agentType,
         })
 
         history.push(answer)

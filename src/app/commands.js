@@ -10,6 +10,7 @@ import { passiveCountOf } from '../channel/sender.js'
 import * as observe from '../channel/observe.js'
 import { resetSession } from '../chat/session-reset.js'
 import { forget, listLongTerm, stats } from '../memory/memory.js'
+import { forgetLibrary } from '../memory/library.js'
 import { configSummary, helpText } from './display.js'
 import { killTask, startTask as launchTask, taskStatus } from '../tasks/task-runner.js'
 import { cleanWorkspace, workspaceStats } from '../ops/workspace.js'
@@ -274,10 +275,16 @@ export const COMMANDS = [
       }
 
       const removed = forget(key, keyword)
+      const removedLibrary = forgetLibrary(key, keyword)
+      const total = removed.length + removedLibrary.length
+      const lines = [
+        ...removed.map((item) => `- ${item}`),
+        ...removedLibrary.map((title) => `- 分类记忆：${title}`),
+      ]
       await reply(
-        removed.length === 0
+        total === 0
           ? `长期记忆里没有含「${keyword}」的条目。发 /memory list 看现在都记了什么。`
-          : `已忘掉 ${removed.length} 条：\n${removed.map((item) => `- ${item}`).join('\n')}`,
+          : `已忘掉 ${total} 条：\n${lines.join('\n')}`,
       )
     },
   },

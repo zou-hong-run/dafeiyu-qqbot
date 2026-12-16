@@ -13,9 +13,32 @@ import { resolveEffort, toChatShape, toResponsesRequest } from './responses-adap
 import { SPILL_HEAD, SPILL_LIMIT, fallbackFromTool, finalizeReply, looksLikeActionRequest, looksLikeInlineOptions, pruneToolOutput } from './text-utils.js'
 import { noteTodoStep, todoPrompt, writeTodos } from './todos.js'
 import { resetSession } from './session-reset.js'
-import { readSkill, skillsPrompt } from '../skills/skills.js'
+import { filterAllowedTools, getSkill, readSkill, skillsPrompt } from '../skills/skills.js'
+import { clearLibrary, recallLibrary, writeMemory } from '../memory/library.js'
 import { appendLesson, selfDoc } from '../skills/self-doc.js'
 import { setGoal, getGoal, clearGoal, goalPrompt } from '../memory/goal.js'
+import { attachDeferredToolHint, searchTools, formatToolSearchResult, toolNameOf } from './tool-search.js'
+import {
+  buildCompactPrompt,
+  buildSpillMessage,
+  clearCompactState,
+  extractCompactSummary,
+  formatRestoreReminder,
+  shrinkOldToolResults,
+  trackReadFile,
+  trackReadSkill,
+} from './compact.js'
+import {
+  getMcpPrompt,
+  isExternalTool,
+  listMcpPrompts,
+  listMcpResources,
+  readMcpResource,
+} from '../mcp/client.js'
+import { formatPromptList, formatResourceList } from '../mcp/format.js'
+import { buildAgentSystemPrompt, filterToolsForAgent, normalizeAgentType } from '../tasks/agents.js'
+import { evaluatePermission, parsePermissionRules } from '../config/rules.js'
+import { emitHook } from '../ops/hooks.js'
 import {
   appendTurn,
   addLongTerm,
@@ -30,6 +53,24 @@ import {
 } from '../memory/memory.js'
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+
+const permissionRulesFile = path.join(projectRoot, 'data', 'permission-rules.txt')
+let permissionRulesCache = { mtimeMs: -1, rules: [] }
+
+// 参数级权限规则（data/permission-rules.txt）：allow/deny/ask，deny > ask > allow
+function currentPermissionRules() {
+  try {
+    const stat = fs.statSync(permissionRulesFile)
+    if (stat.mtimeMs !== permissionRulesCache.mtimeMs) {
+      const rules = parsePermissionRules(fs.readFileSync(permissionRulesFile, 'utf8'))
+      permissionRulesCache = { mtimeMs: stat.mtimeMs, rules }
+    }
+    return permissionRulesCache.rules
+  } catch {
+    if (permissionRulesCache.rules.length > 0) permissionRulesCache = { mtimeMs: -1, rules: [] }
+    return []
+  }
+}
 
 const client = new OpenAI({
   apiKey: env.apiKey,
@@ -93,11 +134,14 @@ const summarizing = new Set()
 const GROUP_SCOPED_TOOLS = new Set(['group_recent_speakers'])
 
 const LOCAL_TOOL_NAMES = new Set([
+  'tool_search',
+  'mcp_assets',
   'remember',
   'note_situation',
   'ask_choice',
   'todo_write',
   'read_skill',
+  'fork_skill',
   'note_lesson',
   'goal',
   'read_group_history',
@@ -152,6 +196,34 @@ const LOCAL_TOOLS = [
   {
     type: 'function',
     function: {
+      name: 'mcp_assets',
+      description:
+        '访问 MCP 服务提供的 resources 和 prompts（只读）。action：' +
+        'list_resources（列资源，可传 server 过滤）、read_resource（按 uri 读资源正文）、' +
+        'list_prompts（列提示词模板及参数）、get_prompt（按 name + arguments 取提示词内容）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list_resources', 'read_resource', 'list_prompts', 'get_prompt'],
+          },
+          server: { type: 'string', description: '可选：只查指定 MCP 服务' },
+          uri: { type: 'string', description: 'read_resource 时的资源 uri' },
+          name: { type: 'string', description: 'get_prompt 时的 prompt 名称' },
+          arguments: {
+            type: 'object',
+            description: 'get_prompt 时的参数键值对',
+            additionalProperties: true,
+          },
+        },
+        required: ['action'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'remember',
       description:
         '把值得长期记住的信息写入记忆，比如对方的身份、职业、偏好、正在做的项目、明确的约定。' +
@@ -160,6 +232,12 @@ const LOCAL_TOOLS = [
         type: 'object',
         properties: {
           text: { type: 'string', description: '一句话事实，如「用户是做前端的，主要在写 React」' },
+          type: {
+            type: 'string',
+            enum: ['user', 'feedback', 'project', 'reference'],
+            description: '记忆分类：user 用户身份偏好（默认）/ feedback 纠正确认 / project 项目上下文 / reference 外部入口',
+          },
+          title: { type: 'string', description: '可选：主题标题，同类同名会更新而不是重复' },
         },
         required: ['text'],
       },
@@ -196,8 +274,48 @@ const LOCAL_TOOLS = [
         type: 'object',
         properties: {
           name: { type: 'string', description: '技能名，如 deploy-static-site' },
+          arguments: {
+            type: 'string',
+            description: '可选：技能参数，会替换正文里的 $ARGUMENTS / $0 / $1 等占位符',
+          },
         },
         required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'fork_skill',
+      description:
+        '在独立的隔离子任务里执行一个技能，返回技能结果，不把中间过程塞进当前对话上下文。' +
+        '适合步骤多、需要跑工具、不想污染主对话的技能；技能若声明了 allowed-tools，只开放对应工具。' +
+        '技能正文里有 $ARGUMENTS 占位符时，把参数放在 arguments 里。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '技能名' },
+          arguments: { type: 'string', description: '传给技能的参数（可选）' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'tool_search',
+      description:
+        '按需加载延迟加载的外部 MCP 工具。外部服务工具默认只列名字、不给参数 schema，调用前先用它取 schema。' +
+        '查询写法：select:工具名（多个用逗号）直接取；关键词（如 weather、slack）搜名称和描述；' +
+        '+词 表示结果必须包含该词。加载后下一轮即可直接调用该工具，不用再搜。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '例如 select:weather_lookup 或 slack message' },
+          max_results: { type: 'integer', description: '最多返回几个，默认 5，上限 20' },
+        },
+        required: ['query'],
       },
     },
   },
@@ -229,6 +347,11 @@ const LOCAL_TOOLS = [
                   type: 'string',
                   enum: ['pending', 'in_progress', 'done'],
                   description: 'pending / in_progress / done',
+                },
+                blockedBy: {
+                  type: 'array',
+                  items: { type: 'integer' },
+                  description: '可选：必须先完成的前置步骤编号（从 1 开始，对应 items 中的位置）',
                 },
               },
               required: ['title', 'status'],
@@ -422,6 +545,12 @@ const LOCAL_TOOLS = [
           goal: {
             type: 'string',
             description: '任务目标和完成标准，写清楚要产出什么、用什么工具、什么算做完',
+          },
+          agent: {
+            type: 'string',
+            enum: ['general', 'explore', 'verify'],
+            description:
+              '子代理类型：general（默认，通用执行）/ explore（只读探索，禁止写文件和 shell）/ verify（验收，只读验证，可跑测试和命令）',
           },
         },
         required: ['goal'],
@@ -741,6 +870,12 @@ function buildSystemPrompt(sessionKey, userText, speaker = {}) {
     parts.push(`【长期记忆】\n${memories.map((item) => `- ${item.text}`).join('\n')}`)
   }
 
+  const library = recallLibrary(sessionKey, userText)
+  if (library.length > 0) {
+    const lines = library.map((item) => `- [${item.type}] ${item.title}：${item.content}`)
+    parts.push(`【分类记忆】\n${lines.join('\n')}`)
+  }
+
   parts.push(`【当前时间】${new Date().toLocaleString('zh-CN', { hour12: false })}`)
 
   return parts.join('\n\n')
@@ -787,11 +922,7 @@ function wrapToolOutput(name, text) {
 
   if (raw.length > SPILL_LIMIT) {
     const saved = spillToolOutput(name, raw)
-    body = saved
-      ? `${raw.slice(0, SPILL_HEAD)}\n\n` +
-        `…（后面还有 ${raw.length - SPILL_HEAD} 字符没放进来。全文 ${raw.length} 字已存到 ${saved}，` +
-        `中间部分用 read_file 读这个路径；找关键词用 shell 的 grep，别把整份内容重新拉一次）`
-      : pruneToolOutput(raw)
+    body = saved ? buildSpillMessage(raw, saved) : pruneToolOutput(raw)
   }
 
   return [
@@ -826,19 +957,14 @@ async function runTool(
     notifyUser,
     broadcastSender,
     recallMessages,
+    deferredCatalog = [],
+    onLoadTools,
+    onSkillAllowedTools,
+    forkSkill,
   },
 
 ) {
   const name = call.function?.name ?? ''
-
-  // 高危工具（shell / run_script / write_file / add_mcp / start_task / ...）走白名单
-  if (isDangerousTool(name) && !isToolAllowed(name, scope, actor)) {
-    console.warn(`[权限] ${sessionKey} 用户 ${actor || '未知'} 调用 ${name} 被拒（不在 ADMIN_OPENIDS）`)
-    return (
-      `工具 ${name} 只对管理员开放（ADMIN_OPENIDS），你的 openid 不在白名单里，这次调用被拒绝。` +
-      '需要这个能力的话，让管理员把你的 openid 加进 .env 的 ADMIN_OPENIDS。'
-    )
-  }
 
   let args = {}
   try {
@@ -852,12 +978,77 @@ async function runTool(
     )
   }
 
+  // 参数级权限规则：deny 永远优先；allow 可放行明确受限的非危险前缀规则（危险前缀规则在 rules 里被忽略）
+  const ruleVerdict = evaluatePermission(currentPermissionRules(), name, args)
+  if (ruleVerdict.decision === 'deny') {
+    return `权限规则拒绝：${ruleVerdict.reason}。`
+  }
+  if (ruleVerdict.decision === 'ask' && !isToolAllowed(name, scope, actor)) {
+    return `这个操作命中需要确认的规则（${ruleVerdict.reason}），当前场景没有人工确认入口，已拒绝。`
+  }
+  const ruleAllowed = ruleVerdict.decision === 'allow'
+
+  // 高危工具（shell / run_script / write_file / add_mcp / start_task / ...）走白名单
+  if (isDangerousTool(name) && !isToolAllowed(name, scope, actor) && !ruleAllowed) {
+    console.warn(`[权限] ${sessionKey} 用户 ${actor || '未知'} 调用 ${name} 被拒（不在 ADMIN_OPENIDS）`)
+    return (
+      `工具 ${name} 只对管理员开放（ADMIN_OPENIDS），你的 openid 不在白名单里，这次调用被拒绝。` +
+      '需要这个能力的话，让管理员把你的 openid 加进 .env 的 ADMIN_OPENIDS。'
+    )
+  }
+
+  if (name === 'tool_search') {
+    if (!isToolAllowed('tool_search', scope, actor)) {
+      return `${denyReason('tool_search', scope, actor)}。`
+    }
+    try {
+      const result = searchTools(deferredCatalog, args.query, args.max_results)
+      const matched = result.matches.map((tool) => toolNameOf(tool))
+      if (matched.length > 0 && typeof onLoadTools === 'function') {
+        onLoadTools(matched, result.matches)
+      }
+      return formatToolSearchResult(result)
+    } catch (error) {
+      return `搜索工具失败：${error?.message ?? error}`
+    }
+  }
+
+  if (name === 'mcp_assets') {
+    if (!isToolAllowed('mcp_assets', scope, actor)) {
+      return `${denyReason('mcp_assets', scope, actor)}。`
+    }
+    try {
+      const action = String(args.action ?? '').trim()
+      const server = String(args.server ?? '').trim()
+      if (action === 'list_resources') return formatResourceList(listMcpResources(server))
+      if (action === 'read_resource') return await readMcpResource(args.uri, server)
+      if (action === 'list_prompts') return formatPromptList(listMcpPrompts(server))
+      if (action === 'get_prompt') {
+        return await getMcpPrompt(args.name, args.arguments ?? {}, server)
+      }
+      return 'action 只能是 list_resources / read_resource / list_prompts / get_prompt'
+    } catch (error) {
+      return `访问 MCP 资源失败：${error?.message ?? error}`
+    }
+  }
+
   if (name === 'remember') {
     if (!isToolAllowed('remember', scope, actor)) {
       return `${denyReason('remember', scope, actor)}。`
     }
     const saved = addLongTerm(sessionKey, args.text)
-    return saved ? `已记住：${args.text}` : '这条已经记过了。'
+    let libraryNote = ''
+    try {
+      const record = writeMemory(sessionKey, {
+        type: args.type,
+        title: args.title,
+        content: args.text,
+      })
+      libraryNote = `，归入「${record.type}」类：${record.title}`
+    } catch (error) {
+      libraryNote = `（分类记忆写入失败：${error?.message ?? error}）`
+    }
+    return saved ? `已记住${libraryNote}：${args.text}` : '这条已经记过了。'
   }
 
   if (name === 'note_lesson') {
@@ -879,9 +1070,30 @@ async function runTool(
       return `${denyReason('read_skill', scope, actor)}。`
     }
     try {
-      return readSkill(args.name)
+      const content = readSkill(args.name, args.arguments)
+      try {
+        const skill = getSkill(args.name)
+        if (typeof onSkillAllowedTools === 'function') onSkillAllowedTools(skill.allowedTools)
+      } catch {
+        // 元数据读取失败不阻断正文返回
+      }
+      return content
     } catch (error) {
       return `读技能失败：${error?.message ?? error}`
+    }
+  }
+
+  if (name === 'fork_skill') {
+    if (!isToolAllowed('fork_skill', scope, actor)) {
+      return `${denyReason('fork_skill', scope, actor)}。`
+    }
+    if (typeof forkSkill !== 'function') {
+      return '当前场景不能执行隔离子任务，请直接用 read_skill 读技能正文后照做。'
+    }
+    try {
+      return await forkSkill({ name: args.name, arguments: args.arguments })
+    } catch (error) {
+      return `执行技能失败：${error?.message ?? error}`
     }
   }
 
@@ -893,9 +1105,13 @@ async function runTool(
       const result = writeTodos(sessionKey, args.items)
       if (result.items.length === 0) return '清单已清空。'
 
-      const lines = result.items.map((item) => {
+      const lines = result.items.map((item, index) => {
         const mark = item.status === 'done' ? '[x]' : item.status === 'in_progress' ? '[~]' : '[ ]'
-        return `${mark} ${item.title}`
+        const blocked =
+          Array.isArray(item.blockedBy) && item.blockedBy.length > 0
+            ? `（被 ${item.blockedBy.map((n) => `#${n}`).join('、')} 阻塞）`
+            : ''
+        return `${index + 1}. ${mark} ${item.title}${blocked}`
       })
 
       return `清单已更新：${result.progress.done}/${result.progress.total} 完成\n${lines.join('\n')}`
@@ -1051,6 +1267,9 @@ async function runTool(
       return `${denyReason('clear_memory', scope, actor)}。`
     }
     resetSession(sessionKey)
+    loadedDeferred.delete(sessionKey)
+    clearCompactState(sessionKey)
+    clearLibrary(sessionKey)
     return '当前会话的记忆、任务清单、待选状态都清空了，从现在开始是全新的对话。'
   }
 
@@ -1204,8 +1423,11 @@ async function runTool(
     if (!goal) return '缺少任务目标，请把要做什么写清楚。'
 
     try {
-      const { id } = startTask(goal)
-      return `后台任务已启动（${id}），它会自己一步步做并汇报进度。现在告诉用户你已经开始处理，让他等通知。`
+      const agent = normalizeAgentType(args.agent)
+      const started = await startTask(goal, { agent })
+      const { id } = started
+      const label = agent === 'explore' ? '只读探索' : agent === 'verify' ? '验收' : '后台'
+      return `${label}任务已启动（${id}），它会自己一步步做并汇报进度。现在告诉用户你已经开始处理，让他等通知。`
     } catch (error) {
       return `启动任务失败：${error?.message ?? error}`
     }
@@ -1293,7 +1515,7 @@ async function runTool(
     }
   }
 
-  if (!isToolAllowed(name, scope, actor)) {
+  if (!isToolAllowed(name, scope, actor) && !ruleAllowed) {
     return `工具 ${name} 在${SCOPE_LABEL[scope] ?? scope}场景不可用，请直接用已有知识回答。`
   }
 
@@ -1342,30 +1564,15 @@ async function summarize(sessionKey, overflow) {
         {
           role: 'system',
           content:
-            '你要写一份交接摘要：写完之后，这段对话的早期内容会被清掉，接手的只有最近几轮原文和这份摘要。\n' +
-            '写清楚，别写成流水账——后面的人只能靠这份摘要知道之前发生了什么。\n' +
-            '要求：\n' +
-            '1. 用对话本来使用的语言写\n' +
-            '2. 自包含：没看过前面内容的人也能看懂在做什么、做到哪了\n' +
-            '3. 保留具体事实，别只给概括：命令、文件路径、参数、返回值、错误原文、关键数字。' +
-            '宁可多一行细节，也别写成「已处理若干问题」\n' +
-            '4. 拿不准或没验证的，明确写「未验证」，不要写成已经完成\n' +
-            '5. 去掉寒暄、客套和重复内容\n\n' +
-            '按这三段输出，每段用短标题开头：\n' +
-            '【已定】已经确定下来的决定和事实（选了什么、为什么、结果如何）\n' +
-            '【未定】还在讨论、没有结论的事，写清卡在哪\n' +
-            '【下一步】没做完的事该干什么，以及已经知道会踩的坑\n' +
-            '不超过 700 字。',
+            '你是会话摘要助手。严格按用户消息要求输出 <analysis> 和 <summary> 两个标签块，' +
+            '不要把草稿写进 summary，也不要输出标签以外的内容。',
         },
-        {
-          role: 'user',
-          content: `【已有摘要】\n${previous || '（无）'}\n\n【新增对话】\n${transcript}`,
-        },
+        { role: 'user', content: buildCompactPrompt(previous, transcript) },
       ],
-      max_tokens: 900,
+      max_tokens: 1800,
     })
 
-    const text = completion.choices?.[0]?.message?.content?.trim()
+    const text = extractCompactSummary(completion.choices?.[0]?.message?.content ?? '')
     if (!text) throw new Error('模型返回了空摘要')
 
     setMidTerm(sessionKey, text)
@@ -1550,6 +1757,8 @@ const DEDUPE_TOOLS = new Set([
   'dns',
   'read_file',
   'list_dir',
+  'grep',
+  'glob',
   'read_document',
   'read_profile',
 ])
@@ -1558,6 +1767,23 @@ const DEDUPE_TTL_MS = 5 * 60_000
 const DEDUPE_MAX_ENTRIES = 60
 const DEDUPE_MAX_CHARS = 20_000
 const dedupeCache = new Map()
+
+// 会话级已加载的外部 MCP 工具：tool_search 命中后记住，后续轮次不用重复搜
+const loadedDeferred = new Map()
+const MAX_LOADED_SESSIONS = 200
+
+function loadedToolsOf(sessionKey) {
+  let set = loadedDeferred.get(sessionKey)
+  if (!set) {
+    set = new Set()
+    loadedDeferred.set(sessionKey, set)
+    if (loadedDeferred.size > MAX_LOADED_SESSIONS) {
+      const oldest = loadedDeferred.keys().next().value
+      loadedDeferred.delete(oldest)
+    }
+  }
+  return set
+}
 
 function dedupeLookup(toolName, argsText) {
   const key = `${toolName}\u0000${argsText}`
@@ -1602,14 +1828,63 @@ async function runToolTracked(call, context) {
   const shouldAudit =
     LOCAL_TOOL_NAMES.has(toolName) && (AUDITED_TOOLS.has(toolName) || isDangerousTool(toolName))
 
+  let hookInput = {}
   try {
-    const result = await runTool(call, context)
+    hookInput = JSON.parse(argsText || '{}')
+  } catch {
+    hookInput = {}
+  }
+
+  try {
+    const preHook = await emitHook('PreToolUse', {
+      sessionKey: context?.sessionKey,
+      tool: toolName,
+      input: hookInput,
+    })
+    if (preHook.blocked) {
+      const message = `工具 ${toolName} 被钩子拦截：${preHook.reason}`
+      noteToolResult(toolName, message)
+      if (shouldAudit) audit(context?.sessionKey || 'unknown', toolName, argsText, message)
+      return message
+    }
+    if (preHook.updatedInput) {
+      call = {
+        ...call,
+        function: { ...call.function, arguments: JSON.stringify({ ...hookInput, ...preHook.updatedInput }) },
+      }
+    }
+
+    let result = await runTool(call, context)
+    const postHook = await emitHook('PostToolUse', {
+      sessionKey: context?.sessionKey,
+      tool: toolName,
+      input: hookInput,
+      result,
+    })
+    if (postHook.additionalContext.length > 0) {
+      result = `${result}\n\n（钩子补充：${postHook.additionalContext.join('；')}）`
+    }
     noteToolResult(toolName, result)
+    if (toolName === 'read_file' || toolName === 'read_skill') {
+      try {
+        const parsed = JSON.parse(argsText || '{}')
+        if (toolName === 'read_file' && parsed.path) trackReadFile(context?.sessionKey, parsed.path)
+        if (toolName === 'read_skill' && parsed.name) trackReadSkill(context?.sessionKey, parsed.name, result)
+      } catch {
+        // 参数解析失败不影响主流程
+      }
+    }
     if (DEDUPE_TOOLS.has(toolName)) dedupeStore(toolName, argsText, result)
     if (shouldAudit) audit(context?.sessionKey || 'unknown', toolName, argsText, result)
     return result
   } catch (error) {
     const message = `调用失败：${error?.message ?? error}`
+    await emitHook('PostToolUseFailure', {
+      sessionKey: context?.sessionKey,
+      tool: toolName,
+      input: hookInput,
+      error: String(error?.message ?? error),
+    }).catch(() => {})
     noteToolResult(toolName, message)
     if (shouldAudit) audit(context?.sessionKey || 'unknown', toolName, argsText, message)
     return `工具 ${toolName} ${message}`
@@ -1807,12 +2082,16 @@ export async function chat(sessionKey, userText, options = {}) {
     .filter(Boolean)
     .slice(0, MAX_IMAGES)
 
+  const promptHook = await emitHook('UserPromptSubmit', { sessionKey, scope, actor, text: userText })
+  const hookExtra = promptHook.additionalContext.length
+    ? `\n\n【钩子补充】\n${promptHook.additionalContext.join('\n')}`
+    : ''
   const needsAction = looksLikeActionRequest(userText)
-  const baseContent = needsAction
+  const baseContent = (needsAction
     ? `${userText}
 
 （提醒：这条是要我动手做的事，这一轮就调用工具，别先回「我这就去」等下一轮）`
-    : userText
+    : userText) + hookExtra
 
   // 早期对话的摘要贴在当前这条消息前面，而不是塞进系统提示词：
   // 系统提示词在最前面，模型对它的利用率不如紧邻当前提问的位置。
@@ -1839,6 +2118,7 @@ ${baseContent}`
     // 压缩后历史是「开头锚点 + 最近若干轮」，中间断了一截。
     // 不告诉模型的话，它会以为这就是全部对话，重复问已经聊过的，
     // 或者把摘要里的结论当成刚说过的话。省略提示插在断点位置上。
+    const restore = elision ? formatRestoreReminder(sessionKey) : ''
     const gap = elision
       ? [
           {
@@ -1846,7 +2126,8 @@ ${baseContent}`
             content:
               `<system-reminder>\n【上下文缺口】这段对话中间省略了约 ${elision.rounds} 轮、` +
               `${elision.tokens} tokens（早期内容已压成摘要，附在本条消息前面）。` +
-              `省略的部分没有原文可查，需要细节就重新问，别猜。\n</system-reminder>`,
+              `省略的部分没有原文可查，需要细节就重新问，别猜。\n</system-reminder>` +
+              (restore ? `\n\n${restore}` : ''),
           },
         ]
       : []
@@ -1881,14 +2162,38 @@ ${baseContent}`
     }
   }
 
+  const externalTools = callTool
+    ? (Array.isArray(tools) ? tools : []).filter((tool) => !LOCAL_TOOL_NAMES.has(tool.function?.name))
+    : []
+  const deferredCatalog = env.toolSearch
+    ? externalTools.filter((tool) => isExternalTool(tool.function?.name))
+    : []
+
   // 本地工具也要过权限：start_task / schedule_task 这类高危的，不配白名单就别让模型看见
-  const localTools = LOCAL_TOOLS.filter(
-    (tool) => !isDangerousTool(tool.function?.name) || isToolAllowed(tool.function.name, scope, actor),
+  const localTools = attachDeferredToolHint(
+    LOCAL_TOOLS.filter(
+      (tool) => !isDangerousTool(tool.function?.name) || isToolAllowed(tool.function.name, scope, actor),
+    ),
+    deferredCatalog,
   )
 
-  const usableTools = callTool
-    ? [...localTools, ...tools.filter((tool) => !LOCAL_TOOL_NAMES.has(tool.function?.name))]
-    : localTools
+  const deferredNameSet = new Set(deferredCatalog.map((tool) => tool.function?.name).filter(Boolean))
+  const loadedNow = loadedToolsOf(sessionKey)
+  const usableTools = [
+    ...localTools,
+    ...externalTools.filter((tool) => {
+      const name = tool.function?.name
+      return !deferredNameSet.has(name) || loadedNow.has(name)
+    }),
+  ]
+
+  const onLoadTools = (names, schemas = []) => {
+    for (const name of names) loadedNow.add(name)
+    for (const schema of schemas) {
+      const name = schema.function?.name
+      if (name && !usableTools.some((tool) => tool.function?.name === name)) usableTools.push(schema)
+    }
+  }
 
   const toolNames = usableTools.map((tool) => tool.function?.name).filter(Boolean)
   if (env.toolDebug) {
@@ -1919,16 +2224,60 @@ ${baseContent}`
   let answer = ''
   let autoPushes = 0
   const callHistory = []
+  let skillToolRestriction = null
   // 模型收尾失败时，别让工具查到的内容跟着丢掉——直接把最后一条真实结果交给用户
   let lastToolSnapshot = null
   let usedChoiceTool = false
+
+  const forkSkill = async ({ name, arguments: skillArgs } = {}) => {
+    const entry = getSkill(name)
+    if (entry.disableModelInvocation) {
+      throw new Error(`技能「${entry.name}」设置了 disable-model-invocation，不能由模型调用`)
+    }
+    const rendered = readSkill(entry.name, skillArgs)
+    return runTaskAgent({
+      taskPrompt: `请按下面的技能说明完成任务，直接给出最终结果：\n\n${rendered}`,
+      agentType: 'general',
+      systemPromptOverride:
+        `你在独立子任务里执行技能「${entry.name}」。用工具把任务做完，只返回最终结果，` +
+        '不要复述内部过程。中间产物写 tmp/。',
+      allowedToolNames: entry.allowedTools,
+      scope,
+      actor,
+      sessionKey: `${sessionKey}:skill:${entry.name}`,
+      tools,
+      callTool,
+      sendImage,
+      audioSender,
+      videoSender,
+      fileSender,
+      cardSender,
+      speakSender,
+      choiceSender,
+      historyReader,
+      profileReader,
+      groupSender,
+      wakeSender,
+      broadcastSender,
+      groupsReader,
+      gitSync,
+      scheduler,
+      recallMessages,
+    })
+  }
+
   outer: for (let round = 0; round < env.maxToolRounds; round += 1) {
     messages[0] = { role: 'system', content: buildSystemPrompt(sessionKey, userText, speaker) }
 
-    const payload = { model: env.model, messages, max_tokens: env.maxOutputTokens }
+    if (round > 0 || messages.length > 20) shrinkOldToolResults(messages, { keepRecent: 6, minChars: 800 })
 
-    if (usableTools.length > 0) {
-      payload.tools = usableTools
+    const payload = { model: env.model, messages, max_tokens: env.maxOutputTokens }
+    const payloadTools = skillToolRestriction
+      ? filterAllowedTools(usableTools, skillToolRestriction)
+      : usableTools
+
+    if (payloadTools.length > 0) {
+      payload.tools = payloadTools
       // 注意：不要用 tool_choice: 'required'。deepseek-flash 的 thinking 模式不支持，
       // 会直接返回 400「Thinking mode does not support this tool_choice」，整轮对话就挂了。
       // 推模型动手只能靠提示词 + 重试。
@@ -2116,6 +2465,12 @@ ${userText}`
         startTask,
         scheduler,
         recallMessages,
+        deferredCatalog,
+        onLoadTools,
+        forkSkill,
+        onSkillAllowedTools: (allowed) => {
+          skillToolRestriction = Array.isArray(allowed) && allowed.length > 0 ? allowed : null
+        },
       })
 
       if (env.toolDebug) {
@@ -2203,11 +2558,17 @@ export async function runTaskAgent({
   notifyUser,
   pullInput = null,
   signal,
+  agentType = 'general',
+  systemPromptOverride = '',
+  allowedToolNames = null,
 }) {
   usageKey = sessionKey
 
+  const taskType = normalizeAgentType(agentType)
+  const baseInstructions =
+    systemPromptOverride || buildAgentSystemPrompt(taskType, taskType === 'general' ? TASK_SYSTEM_PROMPT : '')
   const systemPrompt = [
-    TASK_SYSTEM_PROMPT,
+    baseInstructions,
     workdir
       ? `本次工作的目录：${workdir}\n中间产物写在这里，别散落到项目根。`
       : '',
@@ -2222,16 +2583,44 @@ export async function runTaskAgent({
     { role: 'user', content: taskPrompt },
   ]
 
-  const subTools = tools.filter((tool) => !LOCAL_TOOL_NAMES.has(tool.function?.name))
-  const baseTools = LOCAL_TOOLS.filter(
-    (tool) =>
-      tool.function?.name !== 'start_task' &&
-      tool.function?.name !== 'clear_memory' &&
-      (!isDangerousTool(tool.function?.name) || isToolAllowed(tool.function.name, scope, actor)),
+  const subTools = filterToolsForAgent(
+    (Array.isArray(tools) ? tools : []).filter((tool) => !LOCAL_TOOL_NAMES.has(tool.function?.name)),
+    taskType,
   )
+  const baseTools = filterToolsForAgent(
+    LOCAL_TOOLS.filter(
+      (tool) =>
+        tool.function?.name !== 'start_task' &&
+        tool.function?.name !== 'clear_memory' &&
+        (!isDangerousTool(tool.function?.name) || isToolAllowed(tool.function.name, scope, actor)),
+    ),
+    taskType,
+  )
+  const notifyTools = filterToolsForAgent([TASK_NOTIFY_TOOL], taskType)
+  const scopedSubTools = filterAllowedTools(subTools, allowedToolNames ?? [], [])
+  const scopedBaseTools = filterAllowedTools(baseTools, allowedToolNames ?? [], [])
+  const scopedNotifyTools = filterAllowedTools(notifyTools, allowedToolNames ?? [], [])
+  const deferredCatalog = env.toolSearch
+    ? scopedSubTools.filter((tool) => isExternalTool(tool.function?.name))
+    : []
+  const hintedBaseTools = attachDeferredToolHint(scopedBaseTools, deferredCatalog)
+  const deferredNameSet = new Set(deferredCatalog.map((tool) => tool.function?.name).filter(Boolean))
+  const loadedNow = new Set()
   const usableTools = callTool
-    ? [...baseTools, TASK_NOTIFY_TOOL, ...subTools]
-    : [...baseTools, TASK_NOTIFY_TOOL]
+    ? [
+        ...hintedBaseTools,
+        ...scopedNotifyTools,
+        ...scopedSubTools.filter((tool) => !deferredNameSet.has(tool.function?.name)),
+      ]
+    : [...hintedBaseTools, ...scopedNotifyTools]
+  let skillToolRestriction = null
+  const onLoadTools = (names, schemas = []) => {
+    for (const name of names) loadedNow.add(name)
+    for (const schema of schemas) {
+      const name = schema.function?.name
+      if (name && !usableTools.some((tool) => tool.function?.name === name)) usableTools.push(schema)
+    }
+  }
 
   let answer = ''
   const total = env.taskMaxRounds
@@ -2257,10 +2646,14 @@ export async function runTaskAgent({
       }
     }
 
+    if (round > 0 || messages.length > 20) shrinkOldToolResults(messages, { keepRecent: 6, minChars: 800 })
     const payload = { model: env.model, messages, max_tokens: env.maxOutputTokens }
+    const payloadTools = skillToolRestriction
+      ? filterAllowedTools(usableTools, skillToolRestriction)
+      : usableTools
 
-    if (usableTools.length > 0) {
-      payload.tools = usableTools
+    if (payloadTools.length > 0) {
+      payload.tools = payloadTools
       payload.tool_choice = round < total - 2 ? 'auto' : 'none'
     }
 
@@ -2305,6 +2698,11 @@ export async function runTaskAgent({
         recallMessages,
         startTask: null,
         notifyUser,
+        deferredCatalog,
+        onLoadTools,
+        onSkillAllowedTools: (allowed) => {
+          skillToolRestriction = Array.isArray(allowed) && allowed.length > 0 ? allowed : null
+        },
       })
 
       messages.push({ role: 'tool', tool_call_id: call.id, content: result })

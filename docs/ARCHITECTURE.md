@@ -106,8 +106,9 @@ tools = 本地工具 + MCP 工具（先过权限过滤，见下一节）
 | 层 | 内容 | 上限 | 怎么没的 |
 |---|---|---|---|
 | 短期 | 最近几轮问答原文 | `HISTORY_TURNS` × 2 条（默认 16） | 溢出压成摘要；闲置 `SESSION_TTL_MINUTES` 后清空 |
-| 中期 | 一份交接摘要 | 700 字 | 每次压缩时和新的溢出内容一起重写 |
+| 中期 | 一份交接摘要（九段结构化，analyze 草稿不进上下文） | 约 900 字 | 每次压缩时和新的溢出内容一起重写 |
 | 长期 | `remember` 写的事实 | 60 条 | 只有 `clear_memory` 能删 |
+| 分类记忆 | user / feedback / project / reference 文件 + MEMORY.md 索引 | 索引 200 行/25KB | `clear_memory` 清空；每 6 小时按 24h + 5 个新会话门槛整理索引 |
 
 压缩在三处触发：
 
@@ -129,7 +130,8 @@ tools = 本地工具 + MCP 工具（先过权限过滤，见下一节）
 
 - 摘要**生成失败会回滚**：移出的内容塞回原位，下一轮重试，连续失败 3 次才放弃
 - 溢出原文**归档**到 `data/memory-archive/`（只写不读，保留最近 200 个文件）
-- 摘要按【已定】【未定】【下一步】三段写，避免多次压缩后把「还在讨论」写成「已经定了」
+- 摘要按固定结构化小节写（主要请求/技术概念/文件代码/错误修复/问题解决/用户要求/待办/当前工作/下一步），先写 `<analysis>` 草稿再写 `<summary>`，仓库只保存 summary；每次请求前清理较早的超长工具结果，大输出落盘 `tmp/tool-output/` 只留 2KB 预览和路径
+- 压缩后重新附上最近读过的文件和技能线索，避免模型忘记刚看过的内容
 
 ### 调模型的方式
 
@@ -191,7 +193,7 @@ POST /chat/completions  (tool_choice: auto)
 
 ### 闸门一：模型根本看不见
 
-`src/chat/deepseek.js` 组装 `usableTools` 时，高危工具不在白名单里就**不发给模型**。
+`src/chat/deepseek.js` 组装 `usableTools` 时，高危工具不在白名单里就**不发给模型**。外部 MCP 工具默认延迟加载：只暴露名字，模型先调 `tool_search` 取回 schema 后才进入可用工具列表（`TOOL_SEARCH=off` 关闭）。
 
 `DANGEROUS_TOOLS` 包含：`shell` / `run_script` / `write_file` / `edit_file` / `install_package` / `add_mcp` / `restart_self` / `start_task` / `schedule_task` / `broadcast` / `send_to_group` / `git_sync` 等。
 
@@ -207,6 +209,11 @@ POST /chat/completions  (tool_choice: auto)
 配了 ADMIN_OPENIDS  → 只有白名单里的人能用高危工具（私聊群聊都算）
 没配               → 群里禁用，私聊放开（SHELL_GROUP_ENABLED=true 可放开群里）
 ```
+
+另外两层扩展：
+
+- **参数级权限规则**：`data/permission-rules.txt` 支持 `allow/deny/ask:工具名(内容)`，优先级 deny > ask > allow；危险前缀（python/node/bash/env 等）的 allow 规则自动失效，ask 在没有人工确认入口时按拒绝处理。
+- **生命周期钩子**：`src/ops/hooks.js` 的注册表在 `runToolTracked` 前后触发 `PreToolUse` / `PostToolUse` / `PostToolUseFailure`，聊天入口触发 `UserPromptSubmit`；钩子可拦截、补充上下文或修改工具输入。
 
 ### 分发
 
@@ -232,13 +239,13 @@ runTool()
 
 ### 命令检查（沙箱之前）
 
-`src/mcp-server/shell-guard.js` 的 `inspectCommand()` 先做归一化再匹配：
+`src/mcp-server/shell-guard.js` 的 `inspectCommand()` 分两层：先做原始文本检查（命令替换 `$()`、反引号、进程替换 `<()`、`$IFS`、`/proc/*/environ`、`/dev/tcp`、Zsh `=cmd`、反斜杠转义操作符、控制字符/Unicode 空白、往 `.env`/`data/` 等敏感路径重定向），再做归一化匹配：
 
 ```
 NFKC（ｒｍ → rm）→ 去引号（r''m → rm）→ 去反斜杠 → 去零宽字符 → 归一空白
 ```
 
-然后拦：删根目录 / 删家目录 / 删项目外绝对路径 / 关机 / 磁盘操作 / 读 `.env` / 导出环境变量 / 打印密钥 / SSH 密钥。
+然后拦：删根目录 / 删家目录 / 删项目外绝对路径 / 关机 / 磁盘操作 / 读 `.env` / 导出环境变量 / 打印密钥 / SSH 密钥。破坏性命令（`git reset --hard`、`git push --force`、`rm -rf` 等）附风险提示不拦截；`grep`/`rg`/`diff`/`find`/`test` 退出码 1 由 `src/ops/command-semantics.js` 解释为正常结果。
 
 最后一条是组合判断：**敏感路径 + curl/wget 同时出现** → 拒绝（疑似外传）。
 
@@ -313,6 +320,9 @@ bwrap
 | 文件 | 内容 | 谁写 |
 |---|---|---|
 | `memory.json` | 长期事实 + 中期摘要 | `remember` 工具、摘要压缩 |
+| `memory-library/` | 分类记忆文件 + MEMORY.md 索引 + 整理状态 | `remember` 工具、记忆整理定时器 |
+| `permission-rules.txt` | 参数级 allow/deny/ask 规则（可选，管理员手写） | 权限判定 |
+| `tmp/tool-output/` | 超长工具结果全文落盘（上下文只留预览和路径） | 对话循环 |
 | `self-learned.md` | 机器人自己攒的踩坑经验，**不进仓库**（`data/` 已忽略） | `note_lesson` 工具 |
 | `knowledge.json` | 群知识沉淀 | 洞察定时器 |
 | `situations.json` | 未了结的事（回访用） | `note_situation` 工具 |

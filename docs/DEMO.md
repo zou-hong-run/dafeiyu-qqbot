@@ -65,7 +65,8 @@
 > 3. 撤回你刚才发的那条消息
 > 4. 用 list_schedules 说一遍现在有哪些定时任务
 > 5. 用 read_group_history 统计本群最近谁说话最多
-> 6. 记住「视频标题是《万能大肥鱼》」，然后告诉我记下了
+> 6. 记住「视频标题是《万能大肥鱼》」，type=project，然后告诉我记下了
+> 7. 用 grep 搜项目里 read_file 出现在哪些文件，再用 glob 找 src/**/*.js，最后用 read_file 分段读某个文件
 
 | 项 | 工具 | 备注 |
 |---|---|---|
@@ -75,8 +76,12 @@
 | 撤回 | `recall_message` | 高危工具，只有白名单能用；只能撤当前会话 |
 | 定时任务 | `schedule_task` `list_schedules` `update_schedule` `remove_schedule` | 增删改查都支持，改时间不用重建 |
 | 群记录 | `read_group_history` `read_profile` `list_groups` | 管理员可指定任意群 |
-| 记忆 | `remember` `clear_memory` `note_situation` | 长期事实跨重启保留 |
-| 任务清单 | `todo_write` | 多步任务的进度跟踪 |
+| 记忆 | `remember` `clear_memory` `note_situation` | 长期事实跨重启保留；`remember` 支持 type/title 写入分类记忆文件库 |
+| 任务清单 | `todo_write` | 多步任务进度跟踪，支持 `blockedBy` 前置依赖 |
+| 文件检索 | `grep` `glob` `read_file` | 只读搜索：路径:行号、按修改时间列文件、带行号分段读取 |
+| 工具发现 | `tool_search` `mcp_assets` | 加载外部 MCP 工具 schema；列出/读取 MCP resources 与 prompts |
+| 技能隔离执行 | `read_skill` `fork_skill` | 技能支持参数替换与 allowed-tools；fork_skill 在独立子任务执行 |
+| 子代理 | `start_task`（agent=explore / verify） | 只读探索或独立验收（高危，仅管理员） |
 | 跨群发送 | `send_to_group` `broadcast` | 高危，需要至少两个群 |
 
 ---

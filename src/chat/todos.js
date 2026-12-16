@@ -57,7 +57,7 @@ function scheduleSave() {
 function normalize(items) {
   if (!Array.isArray(items)) throw new Error('items 必须是数组')
 
-  return items
+  const list = items
     .map((item) => {
       const title = String(item?.title ?? '').trim().slice(0, MAX_TITLE)
       const status = String(item?.status ?? 'pending').trim()
@@ -66,6 +66,31 @@ function normalize(items) {
     })
     .filter(Boolean)
     .slice(0, MAX_ITEMS)
+
+  const total = list.length
+  items
+    .filter((item) => String(item?.title ?? '').trim())
+    .slice(0, MAX_ITEMS)
+    .forEach((raw, index) => {
+      const blockers = Array.isArray(raw?.blockedBy)
+        ? [...new Set(raw.blockedBy.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 1 && n <= total && n !== index + 1))]
+        : []
+      if (blockers.length > 0) list[index].blockedBy = blockers
+    })
+
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i]
+    if (item.status !== 'pending' && Array.isArray(item.blockedBy)) {
+      const open = item.blockedBy.filter((n) => list[n - 1]?.status !== 'done')
+      if (open.length > 0) {
+        throw new Error(
+          `第 ${i + 1} 项「${item.title}」被第 ${open.join('、')} 项阻塞，阻塞项全部 done 之前不能标成 ${item.status}`,
+        )
+      }
+    }
+  }
+
+  return list
 }
 
 function entryOf(sessionKey) {
@@ -113,7 +138,13 @@ export function todoPrompt(sessionKey) {
   if (items.length === 0) return ''
 
   const { total, done, open } = progressOf(items)
-  const lines = items.map((item) => `${marker(item.status)} ${item.title}`)
+  const lines = items.map((item, index) => {
+    const blocked =
+      Array.isArray(item.blockedBy) && item.blockedBy.length > 0
+        ? `（被 ${item.blockedBy.map((n) => `#${n}`).join('、')} 阻塞）`
+        : ''
+    return `${index + 1}. ${marker(item.status)} ${item.title}${blocked}`
+  })
 
   return (
     `【任务清单】\n${lines.join('\n')}\n` +

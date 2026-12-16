@@ -70,6 +70,35 @@ export function parseSchedules(text) {
   return tasks
 }
 
+export const FESTIVAL_PROMPT = `每天 9:05 生成今日节日节气报告，发到本群。
+
+内容：
+1. 今天是什么节日/纪念日，或当前是否处于某个节气当天（24 节气）。
+2. 未来 7 天内即将到来的节日和节气，标注具体日期和星期。
+3. 临近法定节假日就附上调休安排。
+
+要求：
+- 先用 now 确认当前年份，再用 search 查该年份的国务院节假日安排和二十四节气日期（例如搜「<当前年份>年放假安排 国务院办公厅」「<当前年份>年二十四节气时间表」），不要凭记忆编造。
+- 不要读取或引用文件名带旧年份的节日节气资料文件；固定公历节日（元旦、儿童节等）可直接给，节气、农历节日和调休必须按当年查询结果。
+- 节假日和调休以国务院当年正式通知为准；搜不到就明确说没查到，不要沿用旧年份安排。
+- 输出 markdown：关键日期用 **加粗**，条目用 - 列表。
+- 不要 # 标题、代码块、表格。
+- 总长不超过 200 字。`
+
+/** 把写死 2026 的旧节日节气任务 prompt 迁移成按当前年份查询，返回被改写的任务 id */
+export function migrateSchedulePrompts(list) {
+  const migrated = []
+  for (const task of Array.isArray(list) ? list : []) {
+    const prompt = String(task?.prompt ?? '')
+    if (!prompt.includes('节日') || !prompt.includes('节气')) continue
+    if (!/2026|节日节气资料_2026/.test(prompt)) continue
+    if (prompt === FESTIVAL_PROMPT) continue
+    task.prompt = FESTIVAL_PROMPT
+    migrated.push(task.id)
+  }
+  return migrated
+}
+
 function load() {
   let text
   try {
@@ -584,7 +613,11 @@ export function schedulerStatus() {
 export function initScheduler({ sendMessage, runTask, selfHeal, recallSent, requestRestart }) {
   deps = { sendMessage, runTask, selfHeal, recallSent, requestRestart }
   tasks = load()
-  persist() // 把清干净的 running 写回磁盘
+  const migrated = migrateSchedulePrompts(tasks)
+  if (migrated.length > 0) {
+    console.log(`[定时] 已把 ${migrated.length} 个写死 2026 年的节日节气任务改成按当前年份查询：${migrated.join('、')}`)
+  }
+  persist() // 把清干净的 running / 迁移结果写回磁盘
 
   const shared = state()
   shared.timer = setInterval(tick, TICK_INTERVAL_MS)

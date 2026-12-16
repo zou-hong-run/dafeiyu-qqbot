@@ -82,6 +82,8 @@ export const env = {
   shellGroupEnabled: process.env.SHELL_GROUP_ENABLED === 'true',
   // 详细日志默认关：每一轮工具调用都会打参数和返回，长期开日志会长得很快
   toolDebug: process.env.TOOL_DEBUG === 'true',
+  // 外部 MCP 工具默认延迟加载，靠 tool_search 取 schema；设 TOOL_SEARCH=off 可关闭
+  toolSearch: process.env.TOOL_SEARCH !== 'off',
 
   taskMaxRounds: Math.floor(positiveNumber('TASK_MAX_ROUNDS', 20)),
   // 允许设成 0：关掉验收不过时的自动续跑

@@ -1,11 +1,11 @@
 # 万能大肥鱼 · 会自己长大的 QQ 机器人
 
-基于 **QQ 官方开放平台 API** + **DeepSeek** 的群聊机器人：有三层记忆、57 个工具、可以自己给自己装技能和新 MCP 服务，还能把耗时任务丢给后台子助手边做边汇报。
+基于 **QQ 官方开放平台 API** + **DeepSeek** 的群聊机器人：有三层记忆 + 分类记忆文件库、62 个工具、可以自己给自己装技能和新 MCP 服务，还能把耗时任务丢给后台子助手边做边汇报。
 
 不是聊天壳子，是一个能动手的 agent：能搜网页、跑 shell、装包、生成图片和视频、发语音、定时爬起来干活。
 
 ![CI](https://github.com/zou-hong-run/dafeiyu-qqbot/actions/workflows/ci.yml/badge.svg)
-![Version](https://img.shields.io/badge/version-3.3.0-orange)
+![Version](https://img.shields.io/badge/version-3.4.0-orange)
 ![Node](https://img.shields.io/badge/node-%3E%3D20.12-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -39,7 +39,7 @@
 ## 特性
 
 - **人格化对话**：人格写在 `src/persona.js`（默认「万能大肥鱼，技术女宅」），也可用 `SYSTEM_PROMPT` 一行覆盖
-- **三层记忆**：短期（最近 N 轮原文，**第一轮永远留着**当锚点）→ 中期（溢出的部分压成三段式摘要：已定 / 未定 / 下一步）→ 长期（跨重启保存的事实，靠 `remember` 工具写入）。压缩在发请求前就会做，摘要失败会回滚重试，溢出原文归档到 `data/memory-archive/`
+- **三层记忆 + 分类记忆库**：短期（最近 N 轮原文，**第一轮永远留着**当锚点）→ 中期（九段结构化交接摘要，先写 `<analysis>` 草稿再写 `<summary>`）→ 长期（跨重启事实，`remember` 写入）。`remember` 同时写分类记忆文件库（`data/memory-library/`，分 user / feedback / project / reference 四类，按相关度召回最多 5 条，定时整理索引）；压缩前清理旧工具结果，大输出落盘 `tmp/tool-output/` 只留 2KB 预览和路径，摘要失败回滚重试，溢出原文归档到 `data/memory-archive/`
 - **记忆之上还有理解**：每小时把群记录沉淀成「本群情况」（谁常来、什么时段、聊什么），每轮自动注入提示词——开口前就知道自己在哪个群
 - **主动接话**：定时翻群记录找「有人问但没人答」的问题，判断能答就主动插一句。抑制很严：每群每小时 ≤2 次、间隔 ≥20 分钟、深夜静默、同问题不重复（`PROACTIVE_ENABLED=true` 开启）
 - **情绪记忆与回访**：对方说「在等审批」「接口一直报错」这类还没了结的事，`note_situation` 记一条；之后每轮提示词里都带着【还在进行中的事】，聊到相关话题会顺手接一句，隔几小时也会主动问「那个后来咋样了」。一件事只问一次，对方不接就不追（`FOLLOWUP_ENABLED=false` 可关）
@@ -51,7 +51,7 @@
 - **私聊流式**：私聊长回复可以走 QQ 单聊流式接口逐段出现。默认**关**——这个接口要在开放平台单独申请权限，没开通时每次都失败；开通了再设 `STREAM_REPLY=true`
 - **连发合并**：同一个人连着发的几段话合成一次输入理解，「帮我查一下 / 今天北京天气 / 要带伞吗」是一条请求，不是三条。窗口按内容判断——话说完 0.8 秒就回，短句或没说完的多等 4 秒（`MERGE_WINDOW_MS=0` 关掉）
 - **不吵人**：群里「还在处理」一轮最多一条、且卡 45 秒才说；工单进度最多两条；重启播报只发私聊、群里一律不发；兜底道歉 10 分钟一条；群友发「安静」「别吵 30」就能让它闭嘴（期间只回 @），说「可以说话了」恢复
-- **57 个工具**：28 个本地工具 + 29 个内置 MCP 工具，外加可热加载的外部 MCP 服务；联网搜索、shell、文件读写、图片/语音/视频/文件/图文卡片、文字转语音、像素画、定时任务、跨群发言、全服通报、技能与 MCP 自我扩展。完整清单和「哪个场景能用哪些」见 [docs/CAPABILITIES.md](docs/CAPABILITIES.md)；想录视频或者自己回归验证，照 [docs/DEMO.md](docs/DEMO.md) 的清单走
+- **62 个工具**：31 个本地工具 + 31 个内置 MCP 工具，外加可热加载的外部 MCP 服务（默认延迟加载，用 `tool_search` 按需取 schema）；联网搜索、shell、文件读写/检索（`grep`/`glob`/`read_file` 分段）、图片/语音/视频/文件/图文卡片、文字转语音、像素画、定时任务、跨群发言、全服通报、技能与 MCP 自我扩展（含 MCP resources/prompts）。完整清单和「哪个场景能用哪些」见 [docs/CAPABILITIES.md](docs/CAPABILITIES.md)；想录视频或者自己回归验证，照 [docs/DEMO.md](docs/DEMO.md) 的清单走
 - **后台子助手**：复杂任务用 `start_task` 交给子 agent，最多 20 步，期间往群里推进度，做完自动汇报
 - **定时任务**：cron 五段表达式，到点执行并把结果推到群里（`schedule_task`）
 - **能看图**：对方发的图片直接喂给 V4.1-Flash（`deepseek-flash`）做多模态理解，能看截图、读文档照片
@@ -63,7 +63,7 @@
 - **重启播报**：重启后只往最近活跃的私聊说一句「我回来了」，群里不发——群友不关心进程重启。有未完成工单会一并列出
 - **观察模式**：`JUDGE_MODE=observe` 时它会评估「这句我本来会接」，但只记一笔不回复，`/observe` 能看到它想插手哪些消息
 - **自我进化**：`write_skill` 写技能、`add_mcp` 注册新 MCP 服务（热加载，不用重启）、`install_package` 装 npm 包
-- **技能按需加载**：技能可以是单文件 `skills/xxx.md`，也可以是目录 `skills/xxx/SKILL.md`（带 `name` / `description` / `when-to-use` 元数据）。正文总量超过 6000 字时只挂摘要 + `read_skill` 提示，避免每轮把几万字技能全塞进上下文
+- **技能按需加载**：技能可以是单文件 `skills/xxx.md`，也可以是目录 `skills/xxx/SKILL.md`（带 `name` / `description` / `when-to-use` 元数据）。正文总量超过 6000 字时只挂摘要 + `read_skill` 提示，避免每轮把几万字技能全塞进上下文；`read_skill` 支持参数替换（`$ARGUMENTS` 等）和 `allowed-tools` 最小权限，`fork_skill` 可在独立子任务里执行技能
 - **权限隔离**：工具按场景（私聊/群聊）和读写属性管控；执行命令的子进程只拿 `PATH` 这类基础变量，**模型 key 和 QQ 密钥一个都不进**
 - **审计日志**：`write_skill` / `add_mcp` / `install_package` / `shell` / `run_script` / `restart_self` / `broadcast` / `send_to_group` / `git_sync` 每次调用都记到 `data/audit.log`（tab 分隔：时间、会话、工具、参数、结果）
 - **按 1.6G 实测内存做了内存预算**：主进程堆 320MB、MCP 子进程 160MB、每条 shell 命令 `ulimit -v 512MB`、`send_file` 单文件 50MB、pm2 RSS 超 420MB 自动重启；命令预估超过「可用 × 75%」直接拒绝，可用低于 300MB 时全部停摆只留救援命令
@@ -118,18 +118,18 @@ sequenceDiagram
 | 维度 | 具体能力 |
 |---|---|
 | **能聊** | 人格化对话、看图（多模态）、连发合并、引用上下文、编号选择题、长回复分段、撤回自己 |
-| **能记** | 短期原文 → 中期摘要 → 长期事实三层，外加情绪记忆、群知识、群画像、目标跟踪、失败复盘，共八种 |
-| **能动手** | 55 个工具：联网搜索、抓网页、跑 shell、读写文件、解析 PDF/Word/Excel、下载、画像素图、搜歌、截视频、发图/语音/视频/文件/卡片 |
+| **能记** | 短期原文 → 九段式中期摘要 → 长期事实 + 分类记忆文件库，外加情绪记忆、群知识、群画像、目标跟踪、失败复盘 |
+| **能动手** | 62 个工具：联网搜索、抓网页、跑 shell、读写文件、解析 PDF/Word/Excel、下载、画像素图、搜歌、截视频、发图/语音/视频/文件/卡片 |
 | **能长大** | `write_skill` 写技能、`add_mcp` 热加载新服务、`install_package` 装包、改完自己源码每 30 分钟自动推到备份分支 |
 | **能主动** | 主动接话（有人问没人答）、回访没结的事、定时任务、后台工单边做边汇报、热点吐槽 |
-| **能自律** | 两道权限闸门、bwrap 沙箱、命令归一化校验、内存预算、审计日志、连续失败自动停下认错 |
+| **能自律** | 两道权限闸门 + 可选参数级权限规则/钩子、bwrap 沙箱、命令原始文本 + 归一化校验、内存预算、审计日志、连续失败自动停下认错 |
 
 ### 工具分布
 
 | 分类 | 数量 | 代表 |
 |---|---|---|
-| 本地工具 | 25 | `send_image` `remember` `ask_choice` `start_task` `send_to_group` |
-| 内置 MCP | 29 | `search` `fetch` `shell` `read_document` `find_video` `draw_pixel` |
+| 本地工具 | 31 | `send_image` `remember` `ask_choice` `start_task` `tool_search` `mcp_assets` `fork_skill` |
+| 内置 MCP | 31 | `search` `fetch` `shell` `read_document` `grep` `glob` `find_video` `draw_pixel` |
 | 外部 MCP | 可扩展 | `fortune` `song` `group_recent_speakers`，`add_mcp` 随时加热加载 |
 
 完整清单、每个工具的用途、以及「哪个场景能用哪些」在 **[docs/CAPABILITIES.md](docs/CAPABILITIES.md)**。
@@ -188,7 +188,7 @@ sequenceDiagram
 
 ### 权限边界
 
-57 个工具里有 17 个是高危的，只对 `ADMIN_OPENIDS` 白名单开放（私聊群聊都算）：
+62 个工具里有 17 个是高危的，只对 `ADMIN_OPENIDS` 白名单开放（私聊群聊都算）：
 
 `shell` `run_script` `write_file` `edit_file` `write_skill` `install_package` `add_mcp` `start_task` `schedule_task` `restart_self` `send_to_group` `broadcast` `git_sync` `note_lesson` `clear_memory` `wake_user`
 
@@ -237,6 +237,7 @@ src/
   config/           配置与权限
     env.js          环境变量解析与校验（缺失直接退出）
     policy.js       工具权限表：哪个场景能用哪个工具、哪些要管理员
+    rules.js        参数级权限规则：allow/deny/ask + 危险 allow 规则识别
 
   chat/             对话本体
     deepseek.js     模型调用、工具定义与执行、提示词组装、后台子 agent
@@ -245,9 +246,12 @@ src/
     choices.js      选择题：编号选项 + 回数字选中
     todos.js        任务清单：拆步骤、打勾、过期提醒
     pending.js      长回复分段后的尾巴暂存，等用户说「接着发」
+    compact.js      结构化摘要、旧工具结果清理、落盘提示、压缩后线索恢复
+    tool-search.js  外部 MCP 工具延迟加载：select/关键词搜索与 schema 输出
 
   memory/           记得住的部分
     memory.js       三层记忆：短期 / 中期 / 长期 + 落盘 data/memory.json
+    library.js      分类记忆文件库：四类记忆 + MEMORY.md 索引 + 定期整理
     goal.js         跨轮目标跟踪
     situations.js   情绪记忆：谁在为什么事发愁，隔几小时回访一次
     knowledge.js    群知识沉淀：每小时重建 data/knowledge.json
@@ -265,6 +269,7 @@ src/
     task-runner.js  兼容层：老接口转发到 ticket + worker
     scheduler.js    定时任务：cron 解析、到点执行、结果推群
     watchdog.js     外部巡检：停滞检测 + 无效循环判定
+    agents.js       子代理类型：general / explore 只读 / verify 验收
     heal.js         自愈节流：定时任务挂了自己去查去改，但有次数上限
     outbox.js       推送台账：补跑 / 重试 / 重启补跑都可能重发，发前先查这里
 
@@ -287,13 +292,18 @@ src/
     usage.js        token 用量与花费统计（/cost）
     pitfalls.js     失败复盘：同一工具连续失败 3 次写进 skills/pitfalls.md
     workspace.js    tmp/ 清理与占用统计
+    fs-search.js    glob 匹配、文本 grep、带行号分段读取
+    hooks.js        生命周期钩子：PreToolUse / PostToolUse / UserPromptSubmit 等
+    command-semantics.js  grep/diff/find 等命令退出码语义
 
   mcp/
     client.js       MCP 客户端：启动内置服务、热加载 data/mcp-registry.json 里的外部服务
+    format.js       MCP resources / prompts 格式化
   mcp-server/       内置 MCP 工具服务（独立子进程）
     index.js        搜索、抓网页、时间、天气、汇率、计算、时区、DNS
-    shell.js        shell 执行与 run_script（黑名单 + 重试 + 后台运行）
-    fs-tools.js     读写文件、编辑、列目录
+    shell.js        shell 执行与 run_script（安全校验 + 重试 + 后台运行）
+    shell-guard.js  命令安全检查：原始文本绕过检查 + 归一化黑名单 + 破坏性提示
+    fs-tools.js     读写文件、编辑、列目录、grep、glob
     doc-tools.js    PDF / Word / Excel 解析
     draw-pixel.js   像素画
     evolve.js       写技能、注册 MCP、装包
@@ -389,6 +399,7 @@ node --check src/index.js
 | `GROUP_AUTO_REPLY` | 关掉关键字触发 |
 | `JUDGE_MODE` | 插话判断：`off` 不判断（默认）/ `observe` 只记录不回复 / `auto` 真的接话 |
 | `JUDGE_COOLDOWN` | `auto` 模式下两次插话的最小间隔（0，觉得吵设 90~300） |
+| `TOOL_SEARCH` | 外部 MCP 工具默认延迟加载；设 `off` 关闭 |
 | `MAX_TOOL_ROUNDS` | 单次对话最多几轮工具调用（12，别设太大，2G 机器扛不住） |
 | `TOOL_TIMEOUT_SECONDS` | 单个工具调用超时（60） |
 | `TASK_MAX_ROUNDS` | 子助手最多执行几步（20） |
@@ -485,17 +496,19 @@ pm2 startup               # 生成开机自启脚本，然后执行它打印出�
 | `send_image` / `send_audio` / `send_video` / `send_file` | 发图片 / 语音 / 视频 / 任意文件（文件走 `msg_type=7`，群里显示成可下载卡片）。文件可发 `downloads/` 和项目根下的文件，`.env`、`data/`、`node_modules/` 不开放 |
 | `send_card` | 图文卡片：标题 + 描述 + 链接 + 封面图外链 |
 | `speak` | 文字转语音，可传 `voice` 换音色（晓晓/晓伊/云希/云健/东北话/粤语等 9 种，见 `media.js` 的 `TTS_VOICES`）；后端按 edge-tts → python edge_tts → espeak-ng 依次探测 |
-| `remember` / `clear_memory` | 写长期记忆 / 清空当前会话全部记忆 |
+| `remember` / `clear_memory` | 写长期记忆（可选 `type` 分类 + `title`，同时写分类记忆文件库）/ 清空当前会话全部记忆（含分类记忆库） |
 | `read_group_history` | 读当前群最近 N 条聊天记录（只限本群，跨群不可见） |
 | `read_profile` | 群成员画像：不传参数列活跃成员排行，传名字看某人发言量/活跃时段/最近说过的话 |
 | `list_groups` / `send_to_group` | 列出待过的群 / 主动往指定群发消息（不需要有人 @，管理员限定）。带 `at` 时走 markdown，没权限会自动降级成纯文本 |
 | `broadcast` | 全服通报：同一段话推给所有待过的群，默认跳过当前群；群数超 3 个必须传 `confirm:true` 才真发，正文超长自动分段 |
-| `start_task` | 把复杂任务丢给后台子助手，边做边汇报 |
+| `start_task` | 把复杂任务丢给后台子助手，边做边汇报；可选 `agent`: `general` / `explore`（只读探索）/ `verify`（独立验收，输出 VERDICT） |
 | `schedule_task` / `list_schedules` / `update_schedule` / `remove_schedule` | 定时任务增删改查（改时间、改内容、启停都不用重建） |
 | `git_sync` | 代码仓库操作：`status` 看状态 / `push` 提交推送 / `pull` 拉最新（管理员） |
 | `goal` | 跨轮目标跟踪：目标没完成就继续推进 |
-| `todo_write` | 任务清单：三步以上的活先拆步骤，做完一项打一次勾，清单挂进提示词防跑偏 |
+| `todo_write` | 任务清单：三步以上的活先拆步骤，做完一项打一次勾；支持 `blockedBy` 前置依赖，未完成时不能推进/完成阻塞项 |
 | `ask_choice` / `note_situation` | 发编号选择题 / 记下「谁在为什么事卡住」 |
+| `tool_search` / `mcp_assets` | 按需加载外部 MCP 工具 schema / 列读 MCP resources、prompts |
+| `read_skill` / `fork_skill` | 读技能全文（支持参数替换与 allowed-tools）/ 在独立子任务执行技能 |
 
 **内置 MCP 工具**（跑在子进程里，通过 MCP 协议调用）
 
@@ -503,10 +516,10 @@ pm2 startup               # 生成开机自启脚本，然后执行它打印出�
 | --- | --- |
 | `search` / `fetch` | 联网搜索（支持 `site:` `after:` 语法）/ 抓网页正文 |
 | `now` / `weather` / `exchange` / `calc` / `timezone` / `dns` | 时间、天气、汇率、精确计算、时区、DNS |
-| `shell` | 执行命令，pm2 等运维命令也能跑。只拦：删根目录/家目录、关机、磁盘操作、读 `.env`、导出环境变量、打印密钥、系统账号与 SSH 密钥；装包/编译前先查可用内存；失败自动重试 3 次；`background:true` 可后台跑 |
+| `shell` | 执行命令，pm2 等运维命令也能跑。先查命令替换/反引号/进程替换/`$IFS`/敏感路径重定向等绕过写法，再查归一化黑名单；破坏性命令附风险提示；`grep`/`diff`/`find` 退出码 1 按正常结果处理；装包/编译前先查可用内存；失败自动重试 3 次；`background:true` 可后台跑 |
 | `run_script` | 把多行脚本写进 `tmp/` 再执行（bash / python / node），不用处理引号转义；支持后台运行和保留脚本 |
 | `restart_self` | 重启自己：延迟几秒后 `pm2 restart <应用名>`，留时间把话说完再重启（应用名自动取 pm2 注入的 `name`） |
-| `read_file` / `write_file` / `list_dir` | 项目内文件读写（`.env`、`data/` 不可写） |
+| `read_file` / `write_file` / `list_dir` / `grep` / `glob` | 项目内文件读写与只读检索：`read_file` 带行号并支持 `start_line` / `max_lines` 分段；`grep` 输出路径:行号；`glob` 按修改时间列文件；`.env`、`data/` 等不开放 |
 | `download` | 下载网络文件到 `downloads/` |
 | `edit_file` | 精确替换文件里的一段内容，改代码用它而不是整文件重写 |
 | `read_document` | 读 PDF / Word / Excel(.xlsx) / CSV / 文本，提取正文给模型（20MB 内，8000 字截断；老版 .xls 要另存为 xlsx） |
@@ -553,7 +566,7 @@ QQ 网关 ──WS──▶ index.js
 
 **自动清理**：每小时跑一次——闲置超过 `SESSION_TTL_MINUTES` 的会话清空短期/中期记忆（`remember` 写的长期事实保留），`downloads/incoming/` 里超过 `MEDIA_TTL_HOURS` 的附件删除。
 
-**记忆分层**：短期只保留最近 `HISTORY_TURNS` 轮原文（超出的自动压成中期摘要），另有一道 token 上限兜底；`remember` 写入的长期事实跨重启保留。
+**记忆分层**：短期只保留最近 `HISTORY_TURNS` 轮原文（超出的自动压成九段式中期摘要），另有一道 token 上限兜底；`remember` 写入的长期事实跨重启保留，并同步到分类记忆文件库（`data/memory-library/`）。
 
 > 这两道上限必须都在：只按 token 裁的话，`CONTEXT_WINDOW_TOKENS` 设得大就永远不触发，短期记忆会一直长下去。
 
@@ -585,7 +598,9 @@ Router（index.js）          接消息、判断要不要干、建工单、统�
 
 边界和默认配置的适用范围在开头那节[安全边界](#安全边界)里；这里说的是每道闸门具体怎么做的。
 
-**shell 命令先归一化再校验**：全角字符（`ｒｍ`）、引号拼接（`r''m`）、反斜杠（`r\m`）、零宽字符都会先被压平成标准形态再匹配黑名单，绕不过去。另外「敏感路径 + 外传工具」同时出现（比如 `cat data/memory.json | nc ...`）会被直接拦下。
+**shell 命令双重校验**：先查原始文本里的命令替换 `$()`、反引号、进程替换、`$IFS`、`/proc/*/environ`、`/dev/tcp`、Zsh `=cmd`、控制字符/Unicode 空白和往敏感路径的重定向；再归一化（全角 `ｒｍ`、引号拼接 `r''m`、反斜杠、零宽字符）后匹配黑名单。另外「敏感路径 + 外传工具」同时出现（比如 `cat data/memory.json | nc ...`）会被直接拦下。`run_script` 的 JS/Python 模板字符串反引号不受 shell 规则误伤。
+
+**可选权限规则与钩子**：`data/permission-rules.txt` 可配置参数级 `allow/deny/ask`（deny > ask > allow，解释器前缀等危险 allow 自动失效）；`src/ops/hooks.js` 支持 PreToolUse / PostToolUse / UserPromptSubmit 等钩子拦截或补充上下文，未配置时不影响原行为。
 
 **shell 子进程不继承密钥**：只传 `PATH / HOME / LANG` 这几个基础变量。前台命令、`background:true` 的后台命令、`install_package` 的 pnpm 一视同仁，`env` 里都看不到 `DEEP_SEEK_API_KEY` 和 `QQ_APP_SECRET`。
 

@@ -24,6 +24,17 @@ tests/
   shell-guard.test.js    shell 命令安全检查：全角/引号拼接绕过、敏感路径外传
   sandbox.test.js        bwrap 遮蔽参数：目录挂 tmpfs、文件盖 /dev/null、不存在的路径跳过
   mcp-guard.test.js      MCP 启动白名单：路径穿越、npx 包必须已安装、环境变量清空
+  tool-search.test.js    外部工具延迟加载：select/关键词搜索、schema 输出
+  compact.test.js        结构化摘要、旧工具结果清理、落盘提示、压缩后线索
+  fs-search.test.js      glob 匹配、grep 检索、read_file 行号分段
+  agents.test.js         explore/verify 子代理工具白名单与验收格式
+  skills.test.js         技能 frontmatter、参数替换、allowed-tools 过滤
+  memory-library.test.js 分类记忆文件库、索引上限、召回与整理门槛
+  shell-guard-extra.test.js 命令替换/IFS/敏感重定向/破坏性提示
+  rules.test.js          参数级权限规则优先级与危险 allow 识别
+  hooks.test.js          生命周期钩子注册、拦截、上下文与错误隔离
+  command-semantics.test.js grep/diff/find 退出码 1 语义
+  mcp-assets.test.js     MCP resources/prompts 格式化
 ```
 
 ## 写测试的几条约定

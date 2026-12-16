@@ -233,3 +233,18 @@ test('定时任务要把 sessionKey 传给 agent（否则群工具全部报「�
   const body = source.slice(start, start + 900)
   assert.match(body, /^\s+sessionKey,\s*$/m, 'runTaskAgent 的参数里要有 sessionKey')
 })
+
+test('写死 2026 的节日节气任务会被迁移成按当前年份查询，且可重复执行', async () => {
+  const { FESTIVAL_PROMPT, migrateSchedulePrompts } = await import('../src/tasks/scheduler.js')
+  const tasks = [
+    { id: 'festival', prompt: '每天 9:05 生成今日节日节气报告。用 search 查准确的 2026 年节假日与节气日期。' },
+    { id: 'news', prompt: '每天早上 8:30 推送热点新闻，用 search 检索当天新闻。' },
+  ]
+  const migrated = migrateSchedulePrompts(tasks)
+  assert.deepEqual(migrated, ['festival'])
+  assert.equal(tasks[0].prompt, FESTIVAL_PROMPT)
+  assert.match(tasks[0].prompt, /先用 now 确认当前年份/)
+  assert.match(tasks[0].prompt, /不要读取或引用文件名带旧年份/)
+  assert.equal(tasks[1].prompt, '每天早上 8:30 推送热点新闻，用 search 检索当天新闻。', '新闻任务不能被动')
+  assert.deepEqual(migrateSchedulePrompts(tasks), [], '迁移应幂等，第二次不再改动')
+})

@@ -3,7 +3,8 @@ import path from 'node:path'
 import { execFile, spawn } from 'node:child_process'
 import { caps, isWindows, memoryInfo } from '../ops/platform.js'
 import { budgetFor } from '../ops/budget.js'
-import { inspectCommand } from './shell-guard.js'
+import { destructiveWarning, inspectCommand } from './shell-guard.js'
+import { interpretExit } from '../ops/command-semantics.js'
 import { sandboxCommand, sandboxSelfTest } from './sandbox.js'
 import { shellSafeEnv } from './shell-env.js'
 import { fileURLToPath } from 'node:url'
@@ -217,14 +218,16 @@ function wrapRiskyCommand(command) {
   return video ? `${prefix}; nice -n 19 ${command}` : `${prefix}; ${command}`
 }
 
-function assertSafeCommand(command, { script = false } = {}) {
+function assertSafeCommand(command, { script = false, language = '' } = {}) {
   const limit = script ? MAX_SCRIPT : MAX_COMMAND
   if (command.length > limit) throw new Error(`内容太长（${command.length} 字符），上限 ${limit}`)
   if (command.includes('\0')) throw new Error('内容包含非法字符')
 
   // 归一化后再匹配：全角、引号拼接、反斜杠这类写法绕不过去。
   // 没有「跳过校验」的开关——之前那个 SHELL_UNRESTRICTED 等于给模型留了个后门。
-  const verdict = inspectCommand(command)
+  // JS/Python 脚本里的反引号是模板字符串，不按 shell 命令替换拦截。
+  const allowTemplate = script && ['node', 'python'].includes(String(language).toLowerCase())
+  const verdict = inspectCommand(command, { allowTemplate })
   if (!verdict.ok) {
     throw new Error(`已拦截：${verdict.reason}。换成安全的写法再试。`)
   }
@@ -402,16 +405,19 @@ async function shell({ command, cwd, timeout_ms: timeoutMs, retries, background 
   for (let round = 0; round <= maxRetries; round += 1) {
     const outcome = await runOnce(execCmd, workDir, waitMs)
     attempts.push(outcome)
-    if (outcome.ok) break
+    const semantic = interpretExit(cmd, outcome.code)
+    if (outcome.ok || !semantic.isError) break
     if (outcome.timedOut) break
     if (round < maxRetries) await delay(1000)
   }
 
   const last = attempts[attempts.length - 1]
+  const lastSemantic = interpretExit(cmd, last.code)
+  const warning = destructiveWarning(cmd)
   const lines = [
     `命令：${cmd}`,
     `工作目录：${workDir}`,
-    `结果：${last.ok ? '成功' : `失败（退出码 ${last.code}${last.timedOut ? '，超时' : ''}）`}`,
+    `结果：${lastSemantic.isError ? `失败（退出码 ${last.code}${last.timedOut ? '，超时' : ''}）` : `成功${lastSemantic.note ? `（${lastSemantic.note}）` : ''}`}`,
     `尝试：${attempts.length} 次${attempts.length > 1 ? `（失败后自动重试，最多 ${maxRetries} 次）` : ''}`,
     `耗时：${last.ms}ms`,
     `预估内存：约 ${estimate.memMB}MB${estimate.tight ? '（当前可用内存偏紧）' : ''}`,
@@ -426,6 +432,8 @@ async function shell({ command, cwd, timeout_ms: timeoutMs, retries, background 
         .join('，')}`,
     )
   }
+
+  if (warning) lines.push(`⚠️ 风险提示：此命令${warning}，请确认是否符合预期。`)
 
   if (last.timedOut && VIDEO_PROCESS.test(cmd)) {
     lines.push(
@@ -499,10 +507,11 @@ async function runScript({ code, language = 'bash', cwd, timeout_ms: timeoutMs, 
   const source = String(code ?? '').trim()
   if (!source) throw new Error('脚本内容不能为空')
 
-  const spec = INTERPRETERS[String(language).toLowerCase()]
+  const lang = String(language).toLowerCase()
+  const spec = INTERPRETERS[lang]
   if (!spec) throw new Error(`不支持的语言 ${language}，可选：${Object.keys(INTERPRETERS).join(' / ')}`)
 
-  assertSafeCommand(source, { script: true })
+  assertSafeCommand(source, { script: true, language: lang })
   assertSandboxUsable()
   assertMemory(source)
 
