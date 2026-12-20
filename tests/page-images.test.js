@@ -186,3 +186,39 @@ test('未知错误码也一律丢掉（fail-closed，不是 fail-open）', async
   const images = await pageImagesOf(BASE, { fetchImpl, resolveImpl })
   assert.deepEqual(images, ['https://ok.example/a.jpg'], '只有明确 DNS 失败才保留，未知错误一律丢')
 })
+
+test('地址里带广告词的图丢掉', () => {
+  for (const ad of [
+    '/ads/banner1.jpg',
+    '/img/promo_2026.png',
+    '/static/sponsor/a.jpg',
+    'https://ad.doubleclick.net/x.jpg',
+  ]) {
+    assert.equal(usableImage(ad, BASE), '', `${ad} 是广告图，不该被当配图`)
+  }
+})
+
+test('广告词要整词匹配，download / address 这类正常路径不误伤', () => {
+  assert.equal(usableImage('/files/download/a.jpg', BASE), 'https://www.news.cn/files/download/a.jpg')
+  assert.equal(usableImage('/news/head/photo.jpg', BASE), 'https://www.news.cn/news/head/photo.jpg')
+  assert.equal(usableImage('/pic/address-2026.jpg', BASE), 'https://www.news.cn/pic/address-2026.jpg')
+})
+
+test('img 标签带广告标记的丢掉', () => {
+  const html = [
+    '<img class="ad-img" src="https://cdn.x.com/pic1.jpg">',
+    '<img src="https://cdn.x.com/pic2.jpg" data-ad="1">',
+    '<img src="https://cdn.x.com/pic3.jpg" alt="广告">',
+    '<img src="https://cdn.x.com/pic4.jpg" id="banner-box">',
+    '<img class="article-img" src="https://cdn.x.com/news-photo.jpg">',
+  ].join('\n')
+  assert.deepEqual(pickImages(html, BASE), ['https://cdn.x.com/news-photo.jpg'])
+})
+
+test('og:image 指向广告位时退回正文图', () => {
+  const html = [
+    '<meta property="og:image" content="https://cdn.x.com/ads/cover.jpg">',
+    '<img src="https://cdn.x.com/photo.jpg">',
+  ].join('\n')
+  assert.deepEqual(pickImages(html, BASE), ['https://cdn.x.com/photo.jpg'])
+})

@@ -6,6 +6,23 @@ import { NET_ERROR, assertPublicUrl, assertPublicUrlResolved, fetchPublic } from
 // 页面里大量 <img> 是二维码、logo、头像、占位图，拿它们当配图等于发垃圾
 const IMAGE_JUNK =
   /(qrcode|zxcode|ewm|erweima|logo|avatar|icon|emoji|sprite|spacer|blank|placeholder|loading|lazy|default[_-]?img|share)/i
+// 广告位、推广图：URL 必须带分隔符才算，否则 download / head 这种正常词会被误伤
+const AD_URL =
+  /(?:^|[/._\-?=&])(?:ads?|adv|advert(?:is\w*)?|adimg|adpic|adx|banner|promo(?:tion)?|sponsor(?:ed)?|guanggao|tuiguang)(?=[/._\-?=&]|$)/i
+// <img> 标签自己写着 class="ad-img"、data-ad 这类
+const AD_TAG_ATTR = /\b(?:class|id)\s*=\s*["'][^"']*(?:^|[\s_-])ad(?:s|vert\w*)?(?=[\s_"-]|$)/i
+const AD_TAG_DATA = /\bdata-(?:ad|ads|advert\w*|promo\w*)\b/i
+const AD_ALT = /\balt\s*=\s*["'][^"']*(?:广告|推广|促销|推广图)/
+// 广告位图片：地址里带 /ads/、banner、promo 这类词，或者 img 标签上写着 class="ad-img"。
+// 网页里的广告图和正文图从 img 上看没有区别，不单独判一遍就会被当成配图发进群里。
+// 词前后必须有分隔符，否则 download、head 这种正常路径会被误伤。
+const IMAGE_AD_URL =
+  /(?:^|[/\-_.?&=~])(?:ads?|adv|advert|adverts|advertisement|banner|promo|promotion|sponsor|sponsored|guanggao)(?:[/\-_.?&=~]|$)/i
+const IMAGE_AD_ATTR = /\b(?:class|id|alt|title)=["']([^"']*)["']/gi
+const IMAGE_AD_TOKEN =
+  /(?:^|[\s_\-])(?:ads?|adv|advert|advertisement|banner|promo|promotion|sponsor|sponsored|guanggao)(?:[\s_\-]|$)|广告|推广|促销|赞助/i
+// data-ad / data-promo 这类标记本身就是广告位的约定写法
+const IMAGE_AD_DATA_ATTR = /\bdata-(?:ad|ads|advert|promo|sponsor)\b/i
 const IMAGE_EXT = /\.(jpe?g|png|webp|gif)(?:[?#]|$)/i
 const MAX_IMAGES = 3
 const MAX_HTML_BYTES = 200_000
@@ -38,12 +55,28 @@ function publicImage(raw, base) {
   return absolute
 }
 
-/** 正文图要用：公网地址 + 图片扩展名 + 不是装饰图 */
+/** 地址看着就是广告位（/ads/、banner_xxx.jpg 这类） */
+export function isAdImageUrl(url) {
+  return IMAGE_AD_URL.test(String(url ?? ''))
+}
+
+/** img 标签自己带了广告标记：class="ad-img"、data-ad、alt="广告" 等 */
+export function isAdImageTag(tag) {
+  const text = String(tag ?? '')
+  if (IMAGE_AD_DATA_ATTR.test(text)) return true
+  for (const matched of text.matchAll(IMAGE_AD_ATTR)) {
+    if (IMAGE_AD_TOKEN.test(matched[1])) return true
+  }
+  return false
+}
+
+/** 正文图要用：公网地址 + 图片扩展名 + 不是装饰图 + 不是广告图 */
 export function usableImage(raw, base) {
   const absolute = publicImage(raw, base)
   if (!absolute) return ''
   if (!IMAGE_EXT.test(absolute)) return ''
   if (IMAGE_JUNK.test(absolute)) return ''
+  if (isAdImageUrl(absolute)) return ''
   return absolute
 }
 
@@ -65,15 +98,20 @@ export function pickImages(html, base) {
     const matched = text.match(pattern)
     if (!matched) continue
     const absolute = publicImage(matched[1], base)
-    if (absolute && !IMAGE_JUNK.test(absolute)) {
+    if (absolute && !IMAGE_JUNK.test(absolute) && !isAdImageUrl(absolute)) {
       found.push(absolute)
       break
     }
   }
 
-  for (const matched of text.matchAll(/<img[^>]+src=["']([^"']+)["']/gi)) {
+  // 整段 img 标签都要看一眼：只读 src 会漏掉 class="ad-img" 这种标记
+  for (const matched of text.matchAll(/<img\b[^>]*>/gi)) {
     if (found.length >= MAX_IMAGES) break
-    const image = usableImage(matched[1], base)
+    const tag = matched[0]
+    if (isAdImageTag(tag)) continue
+    const src = tag.match(/\bsrc=["']([^"']+)["']/i)
+    if (!src) continue
+    const image = usableImage(src[1], base)
     if (image && !found.includes(image)) found.push(image)
   }
 

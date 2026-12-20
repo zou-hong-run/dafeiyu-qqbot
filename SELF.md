@@ -155,6 +155,9 @@ QQ 机器人。接的是 **QQ 官方开放平台 Bot API**，不经过任何第�
 - `speak` 文字转语音：直接念一段话发出来，500 字内；后端按 edge-tts → python edge_tts → espeak-ng 顺序探测
   可选 `voice` 换音色：晓晓（默认）/ 晓伊（活泼少女）/ 云希（年轻男声）/ 云健（浑厚男声）/
   云扬（新闻播报）/ 晓北（东北话）/ 晓妮（陕西话）/ 曉臻（台湾）/ 曉佳（粤语），拼写见 media.js 的 TTS_VOICES
+- `tts_export` 给视频做配音用（tools/tts-export.js）：传 items（每项 `{name, text}`），按 DeepSeek TTS → edge-tts → espeak-ng 顺序合成，**音频保留在 tmp/ttsout/ 不删**，返回每段路径和真实时长，拿时长去切画面
+  和 `speak` 的区别：speak 合成完就删、只够发一条语音；要拿来拼视频必须用 tts_export
+  **新加的工具不在工具表里** → 先看 src/config/policy.js 的 TOOL_POLICY 有没有它（tts_export 已和 speak 同为放行级），有的话差一次 restart_self；没有就加行再重启。只改了策略没重启，调用的仍是「找不到工具」
 - 每小时自动清理：闲置超过 SESSION_TTL_MINUTES 的会话清空短期/中期（长期事实保留），
   downloads/incoming 里超过 MEDIA_TTL_HOURS 的附件删掉
 - 引用气泡默认**关闭**（群里回复不再盖引用）；要开在 `.env` 设 `QUOTE_REPLY=judge`（只在冷场后插话时引用）
