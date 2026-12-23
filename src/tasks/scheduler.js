@@ -441,6 +441,36 @@ async function runHeal(task, error, options) {
   }
 }
 
+// 定时任务结果自检。
+// 起因：2026 年某天 8:30 的早报只发出了一个「<」——模型输出坏在半路，
+// 发送接口不报错，任务状态还是 ok，群里就只收到一个符号。
+// 这里只做最保守的判断：内容短到不可能是正常回复（符号/一两个字），或者代码块没闭合、
+// 标签截断，就算异常。正常回复（哪怕「今天没有节日和节气」这种一句短话）不受影响。
+const MIN_RESULT_MEANINGFUL = 4
+
+function looksBrokenText(text) {
+  const compact = String(text ?? '').replace(/\s+/g, '')
+  if (!compact) return true
+
+  // 中文、字母、数字都算「有内容」，标点符号不算
+  const meaningful = compact.replace(/[\p{P}\p{S}]/gu, '')
+  if (meaningful.length < MIN_RESULT_MEANINGFUL) return true
+
+  // 三反引号数量是奇数：代码块没闭合，基本是输出被截断了
+  if (((compact.match(/```/g) ?? []).length) % 2 === 1) return true
+
+  // 只剩半个 HTML 标签（以 < 开头、没有对应的 >）：也是截断的特征
+  if (/^<[^>]*$/.test(compact)) return true
+
+  return false
+}
+
+// 自检没过时的兜底话术。宁可发一句人话，也不把「<」这种残渣丢进群里。
+function brokenResultNotice(task) {
+  const label = task.name ? `「${task.name}」` : task.id
+  return `${label}这次生成的内容不正常（只有一个符号或太短），已经跳过没发。可以让我手动重跑一次。`
+}
+
 async function fire(task, options = {}) {
   if (task.running) return
   const prevLastRunAt = task.lastRunAt
@@ -461,13 +491,46 @@ async function fire(task, options = {}) {
 
     if (result) {
       // 结果里只留正文：把「定时任务 id｜cron」这种内部前缀去掉，别让它出现在群聊里
-      const text = String(result).trim()
+      let text = String(result).trim()
 
       // 约定：任务无事可说时回空串或 SILENT（可带括号），调度层直接吞掉不推送
       if (!text || /^[\[【(（]?\s*silent\s*[\]】)）]?$/i.test(text)) {
         task.lastStatus = `${task.lastStatus}（静默：无变化未推送）`.slice(0, 160)
         persist()
         return
+      }
+
+      // 内容自检：看着就不像正常回复的，先重跑一次再说，别把一个「<」发进群
+      if (looksBrokenText(text)) {
+        console.log(
+          `[定时] ${task.id} 结果异常（${JSON.stringify(text.slice(0, 60))}，${text.length} 字），重跑一次`,
+        )
+        let retryText = ''
+        try {
+          retryText = String((await deps.runTask(task)) ?? '').trim()
+        } catch (retryError) {
+          console.error(`[定时] ${task.id} 自检重跑失败：`, retryError?.message ?? retryError)
+        }
+
+        const retrySilent = !retryText || /^[\[【(（]?\s*silent\s*[\]】)）]?$/i.test(retryText)
+        if (retrySilent) {
+          task.lastStatus = `${task.lastStatus}（内容异常，重跑后无事可说）`.slice(0, 160)
+          persist()
+          return
+        }
+
+        if (looksBrokenText(retryText)) {
+          console.log(`[定时] ${task.id} 重跑后仍然异常（${JSON.stringify(retryText.slice(0, 60))}），已跳过推送`)
+          task.lastStatus = 'failed: 输出内容异常（自检重跑后仍不通过）'.slice(0, 160)
+          persist()
+          await deps
+            .sendMessage(task.target, brokenResultNotice(task))
+            .catch((error) => console.error('[定时] 发兜底提示失败：', error?.message ?? error))
+          return
+        }
+
+        console.log(`[定时] ${task.id} 自检重跑成功，${retryText.length} 字`)
+        text = retryText
       }
 
       const outcome = await deliver(task, text, options)
